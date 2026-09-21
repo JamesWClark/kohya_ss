@@ -1,4 +1,4 @@
-D:\kohya_ss\.venv\Scripts\python.exe D:\kohya_ss\tools\extract_lora_from_models-nw.py `
+E:\Forge\kohya_ss\venv\Scripts\python.exe E:\Forge\kohya_ss\tools\extract_lora_from_models-nw.py `
 --save_precision fp16 `
 --model_org E:/models/sdxl/base/sd_xl_base_1.0_0.9vae.safetensors `
 --model_tuned E:/models/sdxl/dreamshaperXL_alpha2Xl10.safetensors `
@@ -10,7 +10,7 @@ D:\kohya_ss\.venv\Scripts\python.exe D:\kohya_ss\tools\extract_lora_from_models-
 --dynamic_param 0.9 `
 --verbose
 
-D:\kohya_ss\.venv\Scripts\python.exe D:\kohya_ss\tools\extract_lora_from_models-nw.py `
+E:\Forge\kohya_ss\venv\Scripts\python.exe E:\Forge\kohya_ss\tools\extract_lora_from_models-nw.py `
 --save_precision fp16 `
 --model_org E:/models/sdxl/base/sd_xl_base_1.0_0.9vae.safetensors `
 --model_tuned E:/models/sdxl/proteus_v06.safetensors `
@@ -21,7 +21,7 @@ D:\kohya_ss\.venv\Scripts\python.exe D:\kohya_ss\tools\extract_lora_from_models-
 --dynamic_method sv_cumulative_knee `
 --verbose
 
-D:\kohya_ss\.venv\Scripts\python.exe D:\kohya_ss\tools\lr_finder.py `
+E:\Forge\kohya_ss\venv\Scripts\python.exe E:\Forge\kohya_ss\tools\lr_finder.py `
 E:/models/sdxl/base/sd_xl_base_1.0_0.9vae.safetensors `
 E:/models/sdxl/dreamshaperXL_alpha2Xl10.safetensors `
     --lr_finder_num_layers 16 `
@@ -36,7 +36,7 @@ E:/models/sdxl/dreamshaperXL_alpha2Xl10.safetensors `
     --lr_finder_plot `
     --lr_finder_show_plot
 
-D:\kohya_ss\.venv\Scripts\python.exe D:\kohya_ss\tools\extract_loha_from_tuned_model.py `
+E:\Forge\kohya_ss\venv\Scripts\python.exe E:\Forge\kohya_ss\tools\extract_loha_from_tuned_model.py `
 E:/models/sdxl/base/sd_xl_base_1.0_0.9vae.safetensors `
 E:/models/sdxl/dreamshaperXL_alpha2Xl10.safetensors `
 E:/lora/sdxl/dreamshaperXL_alpha2Xl10_loha_1e-7.safetensors `
@@ -59,7 +59,7 @@ E:/lora/sdxl/dreamshaperXL_alpha2Xl10_loha_1e-7.safetensors `
 --rank_search_strategy binary_search_min_rank `
 --probe_aggressive_early_stop
 
-D:\kohya_ss\venv\Scripts\python.exe D:\kohya_ss\tools\model_diff_report.py `
+E:\Forge\kohya_ss\venv\Scripts\python.exe E:\Forge\kohya_ss\tools\model_diff_report.py `
 E:/models/sdxl/base/sd_xl_base_1.0_0.9vae.safetensors `
 E:/models/sdxl/dreamshaperXL_alpha2Xl10.safetensors `
 --top_n_diff 15 --plot_histograms --plot_histograms_top_n 3 --output_dir ./analysis_results

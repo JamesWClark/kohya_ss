@@ -1,5 +1,6 @@
 import gradio as gr
 import subprocess
+import sys
 from .common_gui import (
     get_folder_path,
     add_pre_postfix,
@@ -56,8 +57,9 @@ def caption_images(
 
     log.info(f"Captioning files in {train_data_dir}...")
     run_cmd = [
-        rf'{get_executable_path("accelerate")}',
-        "launch",
+        sys.executable,
+        "-m",
+        "accelerate.commands.launch",
         rf"{scriptdir}/sd-scripts/finetune/tag_images_by_wd14_tagger.py",
     ]
 

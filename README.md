@@ -1,9 +1,9 @@
 # Kohya's GUI
 
-[![GitHub stars](https://img.shields.io/github/stars/bmaltais/kohya_ss?style=social)](https://github.com/bmaltais/kohya_ss/stargazers)
-[![GitHub forks](https://img.shields.io/github/forks/bmaltais/kohya_ss?style=social)](https://github.com/bmaltais/kohya_ss/network/members)
-[![License](https://img.shields.io/github/license/bmaltais/kohya_ss)](LICENSE.md)
-[![GitHub issues](https://img.shields.io/github/issues/bmaltais/kohya_ss)](https://github.com/bmaltais/kohya_ss/issues)
+[![GitHub stars](https://img.shields.io/github/stars/JamesWClark/kohya_ss?style=social)](https://github.com/JamesWClark/kohya_ss/stargazers)
+[![GitHub forks](https://img.shields.io/github/forks/JamesWClark/kohya_ss?style=social)](https://github.com/JamesWClark/kohya_ss/network/members)
+[![License](https://img.shields.io/github/license/JamesWClark/kohya_ss)](LICENSE.md)
+[![GitHub issues](https://img.shields.io/github/issues/JamesWClark/kohya_ss)](https://github.com/JamesWClark/kohya_ss/issues)
 
 This is a GUI and CLI for training diffusion models.
 
@@ -18,9 +18,16 @@ Key features of this GUI include:
 
 Support for Linux and macOS is also available. While Linux support is actively maintained through community contributions, macOS compatibility may vary.
 
+## JamesWClark Windows Training Fork
+
+This fork includes a qualified Windows training setup for an RTX 3090 Ti (24 GB VRAM, 64 GB system RAM). The fork-specific launcher binds GUI jobs to the local virtual environment, including Accelerate and WD14 captioning, and the LoRA path keeps max-norm regularization statistics on the GPU to avoid repeated host synchronization.
+
+The reproducible setup, exact Torch/CUDA/xFormers versions, pinned `sd-scripts` revision, cleanup rules, and validation checklist are documented in [docs/LOCAL_WINDOWS_REPRODUCTION.md](docs/LOCAL_WINDOWS_REPRODUCTION.md). The optimized runtime is Windows-specific; the upstream Linux, macOS, Docker, and cloud installation paths remain unchanged.
+
 ## Table of Contents
 
 - [Installation Options](#installation-options)
+- [JamesWClark Windows Training Fork](#jameswclark-windows-training-fork)
   - [Local Installation Overview](#local-installation-overview)
     - [`uv` vs `pip` – What's the Difference?](#uv-vs-pip--whats-the-difference)
   - [Cloud Installation Overview](#cloud-installation-overview)
