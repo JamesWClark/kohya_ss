@@ -1,30 +1,30 @@
 # Reproducing the JamesWClark Windows Training Instance
 
-This document describes the promoted Windows training instance in this fork. It is intentionally separate from the general Kohya installation guides because it pins a specific runtime for an RTX 3090 Ti rather than describing every supported platform.
+This document describes the current Windows setup after merging upstream v28.2. It is separate from the general installation guides because it covers offline launch and the fork's RTX 3090 Ti workflow. The Python 3.10/Torch 2.7 runtime was qualified before this merge and is not used by the current launcher.
 
-## Qualified Machine
+## Current Runtime
 
 - Windows 10/11 x64
-- Python 3.10.11 x64
+- Python 3.11, managed by `uv` from the repository's `.python-version`
 - NVIDIA RTX 3090 Ti, 24 GB VRAM, compute capability 8.6
 - 64 GB system RAM
-- NVIDIA driver 595.97 or a later driver that supports the selected CUDA runtime
-- CUDA toolkit 13.0 may be installed globally for other projects; it is not the runtime used by this Torch wheel
+- NVIDIA driver R570 or newer for the locked CUDA 12.8 Torch build
+- Dependencies are pinned by `pyproject.toml` and `uv.lock`; Windows NVIDIA uses Torch 2.11, torchvision 0.26, and xFormers 0.0.35
 
-The installed Torch wheel carries CUDA 12.8 and cuDNN 9.7.1. Do not copy toolkit or cuDNN DLLs into the virtual environment. The NVIDIA driver and the Torch wheel runtime are separate concerns.
+The CUDA runtime ships with the Torch wheel. Do not copy toolkit or cuDNN DLLs into `.venv`. The updated dependency stack has not yet been benchmarked against the previous qualified runtime.
 
 ## Source Revisions
 
-The current promoted checkout was based on:
+The current checkout snapshot is:
 
 ```text
-kohya_ss root: 4161d1d (v25.2.1)
-sd-scripts:    3e6935a07edcb944407840ef74fcaf6fcad352f7
+kohya_ss root: 9a4ba630 (local merge of upstream/master)
+sd-scripts:    88ff6b5391e89822d0463df8769591273d0d28b1 (v0.13.1)
 ```
 
 The `sd-scripts` revision is a git submodule. A reproducible clone must use `--recurse-submodules` and must preserve the recorded submodule gitlink. Do not replace it with the moving upstream branch.
 
-The production checkout contains local changes that must be committed and pushed to `https://github.com/JamesWClark/kohya_ss.git` before a fresh clone can reproduce them automatically. Until those changes are committed, this document is a manifest for the promoted working tree, not a claim that the remote fork already contains the optimization.
+The root merge and any local changes must be pushed to the fork before a fresh clone can reproduce this snapshot.
 
 ## Fresh Windows Checkout
 
@@ -45,41 +45,19 @@ git status --short
 git submodule status
 ```
 
-The root and submodule revisions should match the Source Revisions section after the optimized changes have been committed. A clean status is expected for a reproducible clone.
+The root and submodule revisions should match the Source Revisions section when cloning this snapshot. A clean status is expected for a reproducible clone.
 
 ## Runtime Installation
 
-Install Python 3.10.11 x64, then use the repository's isolated environment. The Windows requirements intentionally select the CUDA 12.8 Torch wheel:
+The current project requires Python 3.11 and uses `pyproject.toml` plus `uv.lock` as the dependency source of truth. Install `uv`, then run this once while connected to the internet:
 
 ```powershell
-py -3.10 -m venv venv
-& .\venv\Scripts\python.exe -m pip install --upgrade pip
-& .\venv\Scripts\python.exe -m pip install -r requirements_pytorch_windows.txt
+uv sync --locked --link-mode=copy --index-strategy unsafe-best-match
 ```
 
-The qualified package set is:
+This creates `.venv`, downloads Python 3.11 if needed, and installs the locked Windows CUDA dependencies. The legacy `venv` and `requirements_pytorch_windows.txt` are not used by the current launcher; the old Python 3.10/Torch 2.7 environment is incompatible with the merged project.
 
-```text
-torch==2.7.0+cu128
-torchvision==0.22.0+cu128
-xformers==0.0.30
-accelerate==1.12.0
-transformers==4.44.2
-diffusers==0.32.2
-bitsandbytes==0.48.2
-safetensors==0.4.4
-numpy==1.26.4
-```
-
-The Windows requirements pin Torch, torchvision, and xFormers and set the PyTorch CUDA 12.8 index. A newer xFormers build is a separate benchmark candidate, not an automatic upgrade.
-
-Do not install or copy these into the qualified environment:
-
-- `torchaudio 2.1.0+cu118`, which is incompatible with Torch 2.7.0+cu128 and is not used by SDXL LoRA training.
-- `nvidia-cudnn-cu11` or manually copied cuDNN 8 DLLs. Torch 2.7.0+cu128 supplies and reports cuDNN 9.7.1.
-- A Triton 2.1.0 Windows wheel from the legacy setup menu. xFormers' available CUDA operators are sufficient for this workload.
-
-TensorFlow, ONNX Runtime, bitsandbytes, and TensorBoard dependencies remain available for optional GUI, WD14 tagging, optimizer, and logging features. They are not all required by every training recipe.
+For a machine that must remain offline from the start, its uv cache must already contain the required Python interpreter and locked packages. Otherwise, provision once while connected before disconnecting.
 
 ## Launching Safely
 
@@ -90,21 +68,13 @@ Set-Location E:\Forge\kohya_ss
 .\gui.bat
 ```
 
-The launcher sets its working directory, clears inherited `PYTHONHOME` and `PYTHONPATH`, prepends the local Torch DLL directory, and invokes the local Python executable. It does not upgrade packages at startup.
+`gui.bat` clears inherited Python environment overrides, sets `UV_OFFLINE=1`, `HF_HUB_OFFLINE=1`, and `TRANSFORMERS_OFFLINE=1`, then runs `uv run --offline --locked`. It uses the existing `.venv` and does not install or update packages at launch. `gui-uv.bat` is the upstream convenience launcher and may access the network to create or update the environment.
 
-Training tabs and WD14 captioning invoke Accelerate as:
+Hugging Face model downloads are disabled by `gui.bat`; models needed by selected features must already be in the local cache. An offline clone also needs its pinned `sd-scripts` submodule initialized and its uv cache populated before launch.
 
-```text
-<local-python> -m accelerate.commands.launch
-```
+## Previous Training Qualification
 
-This avoids stale Windows `accelerate.exe` wrappers whose embedded interpreter path can survive a directory rename. If a copied environment has stale wrappers, regenerate them with:
-
-```powershell
-& .\venv\Scripts\python.exe -m pip install --force-reinstall --no-deps accelerate==1.12.0
-```
-
-## Training Behavior
+The following max-norm timings and validation apply to the pre-merge Python 3.10/Torch 2.7 runtime only. Re-run the same comparison before claiming equivalent performance for the current lockfile.
 
 The optimized max-norm implementation keeps the ratio calculation and adapter scaling on the GPU, reuses the first norm reduction, and transfers only final display statistics. It preserves the existing `scale_weight_norms` behavior; it does not disable max-norm regularization or change its schedule.
 
@@ -116,28 +86,26 @@ Do not use regularization images unless the recipe explicitly requires them. The
 
 ## Validation Checklist
 
-Run these checks after cloning or changing the environment:
+Run these checks after syncing the environment:
 
 ```powershell
-& .\venv\Scripts\python.exe -m pip check
-& .\venv\Scripts\python.exe -B -c "import torch, xformers, library; print(torch.__version__, torch.version.cuda, torch.backends.cudnn.version(), library.__file__)"
-& .\venv\Scripts\python.exe -B -m py_compile kohya_gui\dreambooth_gui.py kohya_gui\finetune_gui.py kohya_gui\lora_gui.py kohya_gui\textual_inversion_gui.py kohya_gui\wd14_caption_gui.py
-& .\venv\Scripts\accelerate.exe launch .\sd-scripts\finetune\tag_images_by_wd14_tagger.py --help
-& .\venv\Scripts\python.exe -B .\test\test_max_norm_candidate.py
+uv run --offline --locked python -c "import gradio, pillow_jxl, torch, xformers; print(gradio.__version__, torch.__version__, torch.version.cuda, xformers.__version__)"
+uv run --offline --locked pytest -q tests/
+uv run --offline --locked python -B -m py_compile kohya_gui\dreambooth_gui.py kohya_gui\textual_inversion_gui.py kohya_gui\wd14_caption_gui.py
+uv run --offline --locked python .\sd-scripts\finetune\tag_images_by_wd14_tagger.py --help
 ```
 
-The runtime check should report Torch `2.7.0+cu128`, CUDA `12.8`, cuDNN `90701`, and a `library.__file__` inside this checkout. The WD14 command with `--help` must exit successfully without downloading a model.
+The checks run from the locked `.venv` without network access. The WD14 help check must exit without downloading a model.
 
 For an actual training comparison, use the same model, dataset, buckets, preset, seed, and GPU workload. Record warm steady-state step time, peak dedicated/shared VRAM, loss behavior, output quality, and resume behavior. Do not compare a cached v3 run with a text-encoder-training v1 run as though they were equivalent recipes.
 
 ## Publishing Checklist
 
-The local production tree was intentionally kept uncommitted while it was being qualified. Before a fresh clone can reproduce it:
+Before a fresh clone can reproduce local fork changes:
 
-1. Review `git diff` and `git diff --submodule=diff`.
-2. Commit the root launcher, GUI, preset, test, and documentation changes.
-3. Commit the `sd-scripts` submodule change in its own repository and update the root gitlink, or publish the required submodule revision where the root gitlink can resolve it.
-4. Push the root commit and submodule commit to the fork.
-5. Clone into a new directory with `--recurse-submodules` and run the validation checklist.
+1. Review `git status`, `git diff`, and the `sd-scripts` gitlink.
+2. Commit the intended root changes. If the submodule gitlink changes, make sure that commit is reachable from its remote.
+3. Push the root commit to the fork.
+4. Clone into a new directory with `--recurse-submodules` and run the validation checklist.
 
 Do not commit model files, generated captions, training outputs, virtual environments, setup logs, or personal datasets. Keep presets that contain personal paths out of public history unless those paths are intentionally part of the fork documentation.

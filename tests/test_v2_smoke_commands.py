@@ -89,7 +89,9 @@ def merged_fields(case, root: Path) -> dict:
 def split_argv(argv):
     """(accelerate flags, script name, script flags) with the TOML path made constant."""
     i = next(n for n, a in enumerate(argv) if a.endswith(".py"))
-    launch = argv.index("launch")
+    launch = next(
+        n for n, arg in enumerate(argv) if arg in {"launch", "accelerate.commands.launch"}
+    )
     script_args = [
         # Any separator: Windows paths use "\\".
         "<toml>" if a.endswith(".toml") and os.path.dirname(a) else a

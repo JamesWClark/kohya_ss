@@ -1,8 +1,18 @@
 # JamesWClark Windows Training Fork
 
-This fork includes a qualified Windows training setup for an RTX 3090 Ti (24 GB VRAM, 64 GB system RAM). Training jobs use the local Python environment for Accelerate and WD14 captioning, and LoRA max-norm regularization keeps statistics on the GPU to avoid repeated host synchronization.
+This fork carries Windows training changes for an RTX 3090 Ti (24 GB VRAM, 64 GB system RAM). The previous Python 3.10/Torch 2.7 qualification predates the merge to upstream v28.2; the current runtime is defined by `pyproject.toml` and `uv.lock` and has not yet been performance-requalified.
 
-The reproducible setup, exact Torch/CUDA/xFormers versions, pinned `sd-scripts` revision, cleanup rules, and validation checklist are documented in [docs/LOCAL_WINDOWS_REPRODUCTION.md](docs/LOCAL_WINDOWS_REPRODUCTION.md). The optimized runtime is Windows-specific; upstream Linux, macOS, Docker, and cloud installation paths remain unchanged.
+See [docs/LOCAL_WINDOWS_REPRODUCTION.md](docs/LOCAL_WINDOWS_REPRODUCTION.md) for runtime setup, offline launch behavior, source revisions, and validation.
+
+## First-Time Setup and Offline Launch
+
+The current project requires Python 3.11 and installs dependencies from `uv.lock`. On a connected machine, provision the environment once from the repository root:
+
+```powershell
+uv sync --locked --link-mode=copy --index-strategy unsafe-best-match
+```
+
+After that completes, start the GUI with `.\gui.bat` while offline. The launcher disables uv and Hugging Face network access and uses the existing locked environment. A fresh machine that has never been provisioned needs the Python interpreter and packages in its uv cache before it can sync without internet. Model-dependent features also need their model files cached locally.
 
 ## Syncing Upstream Changes
 
