@@ -1,33 +1,79 @@
 from PIL import Image
-from transformers import Blip2Processor, Blip2ForConditionalGeneration
 import torch
 import gradio as gr
 import os
 
 from .common_gui import get_folder_path, scriptdir, list_dirs
 from .custom_logging import setup_logging
+from .image_formats import IMAGE_EXTENSIONS
 
 # Set up logging
 log = setup_logging()
 
+# Salesforce/blip2-opt-2.7b tip tokenizer JSON broke TokenizerFast (ModelWrapper)
+# under transformers 4.54 (#2992, #3037, #3367). Keep the known-good revision
+# pinned; the tip is not re-verified on transformers 5.
+BLIP2_MODEL_ID = "Salesforce/blip2-opt-2.7b"
+BLIP2_HF_REVISION = "51572668da0eb669e01a189dc22abe6088589a24"
+
+
+def get_caption_device(torch_module=None):
+    """Return preferred device string: cuda → xpu → mps → cpu.
+
+    Mirrors sd-scripts device preference without importing the submodule.
+    ``torch_module`` is injectable for unit tests (defaults to global torch).
+    """
+    t = torch if torch_module is None else torch_module
+    try:
+        if hasattr(t, "cuda") and t.cuda.is_available():
+            return "cuda"
+    except Exception:
+        pass
+    try:
+        if hasattr(t, "xpu") and t.xpu.is_available():
+            return "xpu"
+    except Exception:
+        pass
+    try:
+        if hasattr(t, "mps") and t.mps.is_available():
+            return "mps"
+    except Exception:
+        pass
+    return "cpu"
+
+
+def get_blip2_processor_load_kwargs():
+    """Kwargs for Blip2Processor.from_pretrained (revision + slow tokenizer)."""
+    return {
+        "revision": BLIP2_HF_REVISION,
+        "use_fast": False,
+    }
+
+
+def get_blip2_model_load_kwargs(dtype=None):
+    """Kwargs for Blip2ForConditionalGeneration.from_pretrained."""
+    kwargs = {"revision": BLIP2_HF_REVISION}
+    if dtype is not None:
+        kwargs["dtype"] = dtype
+    return kwargs
+
 
 def load_model():
-    # Set the device to GPU if available, otherwise use CPU
-    if hasattr(torch, 'cuda') and torch.cuda.is_available():
-        device = 'cuda'
-    elif hasattr(torch, 'mps') and torch.mps.is_available():
-        device = 'mps'
-    else:
-        device = 'cpu'
+    # Lazy import: the transformers Blip2 stack is slow to import and only
+    # needed when captioning, so keep it out of the GUI cold start.
+    from transformers import Blip2Processor, Blip2ForConditionalGeneration
 
+    device = get_caption_device()
 
-    # Initialize the BLIP2 processor
-    processor = Blip2Processor.from_pretrained("Salesforce/blip2-opt-2.7b")
-    log.debug('Processor initialized: %s', processor)
+    # Initialize the BLIP2 processor (pinned revision; avoid fast-tokenizer ModelWrapper)
+    processor = Blip2Processor.from_pretrained(
+        BLIP2_MODEL_ID, **get_blip2_processor_load_kwargs()
+    )
+    log.debug("Processor initialized: %s", processor)
 
     # Initialize the BLIP2 model
     model = Blip2ForConditionalGeneration.from_pretrained(
-        "Salesforce/blip2-opt-2.7b", torch_dtype=torch.float16
+        BLIP2_MODEL_ID, **get_blip2_model_load_kwargs(dtype=torch.float16)
     )
 
     # Move the model to the specified device
@@ -48,8 +94,8 @@ def get_images_in_directory(directory_path):
     """
     import os
 
-    # List of common image file extensions to look for
-    image_extensions = [".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp"]
+    # The image files the trainer reads, plus .gif
+    image_extensions = (*IMAGE_EXTENSIONS, ".gif")
 
     # Generate a list of image file paths in the directory
     image_files = [
@@ -327,7 +373,7 @@ def gradio_blip2_caption_gui_tab(headless=False, directory_path=None):
             with gr.Tab("Nucleus sampling"):
                 with gr.Row():
                     do_sample = gr.Checkbox(label="Sample", value=True)
-                    
+
                     temperature = gr.Slider(
                         minimum=0.5,
                         maximum=1.0,

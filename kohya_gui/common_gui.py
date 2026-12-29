@@ -1,21 +1,29 @@
 try:
-    from tkinter import filedialog, Tk
+    from tkinter import Tk, filedialog
 except ImportError:
     pass
-from easygui import msgbox, ynbox
-from typing import Optional
-from .custom_logging import setup_logging
-from .sd_modeltype import SDModelType
-
+import json
 import os
 import re
-import gradio as gr
-import sys
-import shlex
-import json
-import math
 import shutil
+import sys
+from collections.abc import Callable, Mapping, MutableMapping
+
+import gradio as gr
 import toml
+from easygui import msgbox, ynbox
+
+from .custom_logging import setup_logging
+from .extra_args import ExtraArgsError, extra_args_problem, split_extra_args
+from .image_formats import is_image_file
+from .redaction import (
+    is_secret_key,
+    redact_command,
+    redact_toml_text,
+    saved_value,
+)
+from .sd_modeltype import SDModelType
+from .toml_dump import dump_toml
 
 # Set up logging
 log = setup_logging()
@@ -23,7 +31,7 @@ log = setup_logging()
 folder_symbol = "\U0001f4c2"  # 📂
 refresh_symbol = "\U0001f504"  # 🔄
 save_style_symbol = "\U0001f4be"  # 💾
-document_symbol = "\U0001F4C4"  # 📄
+document_symbol = "\U0001f4c4"  # 📄
 
 scriptdir = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 
@@ -67,43 +75,236 @@ ENV_EXCLUSION = ["COLAB_GPU", "RUNPOD_POD_ID"]
 
 def get_executable_path(executable_name: str = None) -> str:
     """
-    Retrieve and sanitize the path to an executable in the system's PATH.
+    Resolve a console-script executable for the current environment.
+
+    Prefers ``PATH`` (``shutil.which``). When that fails — common when the
+    venv interpreter is invoked directly without activation, so
+    ``.venv/Scripts`` / ``.venv/bin`` is not on ``PATH`` — falls back to the
+    scripts directory of ``sys.prefix`` (the active interpreter's env).
 
     Args:
-    executable_name (str): The name of the executable to find.
+        executable_name: Bare name of the executable (e.g. ``"accelerate"``).
 
     Returns:
-    str: The full, sanitized path to the executable if found, otherwise an empty string.
+        Full path to the executable if found, otherwise an empty string.
     """
-    if executable_name:
-        executable_path = shutil.which(executable_name)
-        if executable_path:
-            # Replace backslashes with forward slashes on Windows
-            # if os.name == "nt":
-            #     executable_path = executable_path.replace("\\", "/")
-            return executable_path
-        else:
-            return ""  # Return empty string if the executable is not found
-    else:
-        return ""  # Return empty string if no executable name is provided
+    if not executable_name:
+        return ""
+
+    executable_path = shutil.which(executable_name)
+    if executable_path:
+        return executable_path
+
+    # Fallback: entry points installed into this interpreter's environment.
+    scripts_dir = os.path.join(sys.prefix, "Scripts" if os.name == "nt" else "bin")
+    candidates = [executable_name]
+    if os.name == "nt" and not os.path.splitext(executable_name)[1]:
+        candidates = [executable_name + ext for ext in (".exe", ".cmd", ".bat")]
+
+    for name in candidates:
+        candidate = os.path.join(scripts_dir, name)
+        if os.path.isfile(candidate):
+            return candidate
+
+    return ""
 
 
-def calculate_max_train_steps(
-    total_steps: int,
-    train_batch_size: int,
-    gradient_accumulation_steps: int,
-    epoch: int,
-    reg_factor: int,
-):
-    return int(
-        math.ceil(
-            float(total_steps)
-            / int(train_batch_size)
-            / int(gradient_accumulation_steps)
-            * int(epoch)
-            * int(reg_factor)
+def resolve_max_train_epochs(max_train_steps, max_train_epochs, epoch) -> int:
+    """Return the ``max_train_epochs`` value to send to sd-scripts.
+
+    A user-set Max train steps or Max train epoch wins and passes through. With
+    both at 0 the Epoch field is sent as ``max_train_epochs`` so sd-scripts counts
+    the steps per epoch itself: it knows the buckets, so a step count computed
+    here from image counts stops short of the requested epochs (#2965).
+    """
+    steps = int(max_train_steps or 0)
+    epochs = int(max_train_epochs or 0)
+    if steps == 0 and epochs == 0:
+        return int(epoch or 0)
+    return epochs
+
+
+def describe_max_train(max_train_steps, max_train_epochs) -> str:
+    """One log line saying which limit sd-scripts will train to."""
+    if int(max_train_steps or 0) > 0:
+        return f"Max train steps: {max_train_steps}"
+    if int(max_train_epochs or 0) > 0:
+        return (
+            f"Max train epochs: {max_train_epochs} (sd-scripts counts the steps "
+            "per epoch, buckets included)"
         )
-    )
+    return "Max train steps: 0. sd-scripts will therefore default to 1600. Please specify a different value if required."
+
+
+def should_recommend_headless(
+    headless: bool = False,
+    *,
+    environ: Mapping[str, str] | None = None,
+    platform: str | None = None,
+) -> bool:
+    """
+    Return True when starting without --headless is likely to hang on native dialogs.
+
+    Remote/SSH sessions and Unix environments without DISPLAY/Wayland cannot
+    interact with easygui/tkinter prompts that run on the server process.
+    Callers should pass --headless so overwrite confirmation is skipped and
+    local file-picker buttons stay hidden.
+
+    Parameters:
+        headless: Whether --headless was already requested.
+        environ: Environment mapping (defaults to os.environ; injectable for tests).
+        platform: sys.platform value (injectable for tests).
+
+    Returns:
+        True if a startup warning recommending --headless should be emitted.
+    """
+    if headless:
+        return False
+
+    env = os.environ if environ is None else environ
+    plat = sys.platform if platform is None else platform
+
+    # OpenSSH (and compatible) session markers — cross-platform when set.
+    if any(env.get(key) for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
+        return True
+
+    # Non-Windows without a graphical display: native dialogs will hang.
+    if plat != "win32":
+        if not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+            return True
+
+    return False
+
+
+_PROXY_VARS = (
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+)
+_LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+_REGISTRY_PROXY_VARS = {
+    "http": "HTTP_PROXY",
+    "https": "HTTPS_PROXY",
+    "all": "ALL_PROXY",
+}
+
+
+def _read_windows_proxy_registry() -> tuple[Mapping[str, str], str]:
+    """Return the Windows system proxies and the ProxyOverride string (empty elsewhere)."""
+    if sys.platform != "win32":
+        return {}, ""
+    import urllib.request
+    import winreg
+
+    proxies = urllib.request.getproxies_registry()
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            override = str(winreg.QueryValueEx(key, "ProxyOverride")[0])
+    except OSError:
+        override = ""
+    return proxies, override
+
+
+def _registry_override_to_no_proxy(override: str) -> list:
+    """Translate a ProxyOverride list (';'-separated) into NO_PROXY entries.
+
+    "<local>" (hosts without a dot) is already covered by the local hosts, and a
+    wildcard such as "*.corp" becomes the suffix ".corp". Patterns NO_PROXY cannot
+    express (a "*" anywhere but the start) are dropped.
+    """
+    entries = []
+    for item in override.split(";"):
+        item = item.strip().lstrip("*")
+        if item and "*" not in item and item != "<local>":
+            entries.append(item)
+    return entries
+
+
+def ensure_local_bypasses_proxy(
+    listen: str | None = None,
+    *,
+    environ: MutableMapping[str, str] | None = None,
+    registry: Callable[[], tuple[Mapping[str, str], str]] | None = None,
+) -> Callable[[], None]:
+    """
+    Keep Gradio's own requests to the GUI's address off the HTTP proxy (#2399, #3655).
+
+    `Blocks.launch()` calls its own URL with httpx (`startup-events`), which honours
+    HTTP(S)_PROXY; without a localhost exclusion that call fails. This appends the
+    local hosts, plus a specific --listen host, to NO_PROXY/no_proxy.
+
+    A lone NO_PROXY makes urllib ignore the Windows registry proxy for the whole
+    process, and httpx ignores the registry's ProxyOverride. So with no proxy
+    variable set, the registry proxies and ProxyOverride entries are exported to
+    the environment first. With no proxy at all, nothing changes.
+
+    The edit is only needed while `launch()` starts the server. NO_PROXY cannot
+    express the registry's `<local>` rule (every host without a dot), so the
+    caller must call the returned function as soon as the startup requests are
+    done: it puts the user's own variables back, and urllib/httpx then apply the
+    registry (with `<local>`) or the user's environment themselves.
+
+    Parameters:
+        listen: The --listen host (a wildcard or local address adds nothing new).
+        environ: Environment to edit (defaults to os.environ; injectable for tests).
+        registry: Returns (proxies, ProxyOverride) of the Windows system settings
+            (defaults to the real registry on Windows; injectable for tests).
+
+    Returns:
+        A function that restores the environment variables this call changed
+        (safe to call more than once).
+    """
+    env = os.environ if environ is None else environ
+    names = (*_PROXY_VARS, "NO_PROXY", "no_proxy")
+    before = {name: env.get(name) for name in names}
+
+    def restore() -> None:
+        for name, value in before.items():
+            if value is None:
+                env.pop(name, None)
+            else:
+                env[name] = value
+
+    hosts = list(_LOCAL_HOSTS)
+    if not any(env.get(key) for key in _PROXY_VARS):
+        proxies, override = (registry or _read_windows_proxy_registry)()
+        exported = {
+            var: proxies[name]
+            for name, var in _REGISTRY_PROXY_VARS.items()
+            if proxies.get(name)
+        }
+        if not exported:
+            return restore
+        env.update(exported)
+        hosts += _registry_override_to_no_proxy(override)
+
+    if listen and listen not in ("0.0.0.0", "::", *_LOCAL_HOSTS):
+        hosts.append(listen)
+    # urllib/httpx prefer the lowercase name when both exist, so both must carry
+    # the union of the user's entries or one of them would hide the other's.
+    merged = []
+    for key in ("NO_PROXY", "no_proxy"):
+        merged += [h.strip() for h in env.get(key, "").split(",") if h.strip()]
+    merged += hosts
+    value = ",".join(dict.fromkeys(merged))
+    env["NO_PROXY"] = env["no_proxy"] = value
+    return restore
+
+
+HEADLESS_RECOMMENDATION_MESSAGE = (
+    "No interactive display detected (or SSH session). "
+    "Native dialogs (easygui/tkinter) can block the process. "
+    "Start with --headless for remote/SSH use so overwrite confirmation "
+    "and local file pickers are skipped."
+)
 
 
 def check_if_model_exist(
@@ -344,7 +545,7 @@ def update_my_data(my_data):
                 my_data[key] = int(value)
             except ValueError:
                 # Handle the case where the string is not a valid float
-                my_data[key] = int(0)
+                my_data[key] = 0
 
     # Convert values to int if they are strings
     for key in ["lr_scheduler_num_cycles"]:
@@ -354,19 +555,16 @@ def update_my_data(my_data):
                 my_data[key] = int(value)
             except ValueError:
                 # Handle the case where the string is not a valid float
-                my_data[key] = int(1)
+                my_data[key] = 1
 
-    for key in [
-        "max_train_steps",
-        "caption_dropout_every_n_epochs"
-    ]:
+    for key in ["max_train_steps", "caption_dropout_every_n_epochs"]:
         value = my_data.get(key)
         if value is not None:
             try:
                 my_data[key] = int(value)
             except ValueError:
                 # Handle the case where the string is not a valid float
-                my_data[key] = int(0)
+                my_data[key] = 0
 
     # Convert values to int if they are strings
     for key in ["max_token_length"]:
@@ -376,7 +574,7 @@ def update_my_data(my_data):
                 my_data[key] = int(value)
             except ValueError:
                 # Handle the case where the string is not a valid float
-                my_data[key] = int(75)
+                my_data[key] = 75
 
     # Convert values to float if they are strings, correctly handling float representations
     for key in [
@@ -392,7 +590,7 @@ def update_my_data(my_data):
                 my_data[key] = float(value)
             except ValueError:
                 # Handle the case where the string is not a valid float
-                my_data[key] = float(0.0)
+                my_data[key] = 0.0
 
     # Convert values to float if they are strings, correctly handling float representations
     for key in ["lr_scheduler_power"]:
@@ -402,7 +600,7 @@ def update_my_data(my_data):
                 my_data[key] = float(value)
             except ValueError:
                 # Handle the case where the string is not a valid float
-                my_data[key] = float(1.0)
+                my_data[key] = 1.0
 
     # Update LoRA_type if it is set to LoCon
     if my_data.get("LoRA_type", "Standard") == "LoCon":
@@ -503,10 +701,17 @@ def get_file_path(
         root.wm_attributes("-topmost", 1)  # Ensure the dialog is topmost
         root.withdraw()  # Hide the root window to show only the dialog
 
+        # default_extension may be a single extension (".toml") or a
+        # space-separated list (".toml .json") when multiple file types
+        # should be selectable in the dialog; the filter pattern must list
+        # every extension or the OS dialog hides all but the first.
+        extensions = default_extension.split()
+        patterns = " ".join(f"*{ext}" for ext in extensions)
+
         # Open the file dialog and capture the selected file path
         file_path = filedialog.askopenfilename(
-            filetypes=((extension_name, f"*{default_extension}"), ("All files", "*.*")),
-            defaultextension=default_extension,
+            filetypes=((extension_name, patterns), ("All files", "*.*")),
+            defaultextension=extensions[0],
             initialfile=initial_file,
             initialdir=initial_dir,
         )
@@ -577,7 +782,7 @@ def get_any_file_path(file_path: str = "") -> str:
             if not file_path:
                 file_path = current_file_path
     except KeyError as e:
-        raise EnvironmentError(f"Failed to access environment variables: {e}")
+        raise OSError(f"Failed to access environment variables: {e}")
 
     # Return the selected or fallback file path
     return file_path
@@ -765,21 +970,16 @@ def add_pre_postfix(
     if prefix == "" and postfix == "":
         return
 
-    # Define the image file extensions to filter
-    image_extensions = (".jpg", ".jpeg", ".png", ".webp")
-
     # If recursive is true, list all image files in the folder and its subfolders
     if recursive:
         image_files = []
         for root, dirs, files in os.walk(folder):
             for file in files:
-                if file.lower().endswith(image_extensions):
+                if is_image_file(file):
                     image_files.append(os.path.join(root, file))
     else:
         # List all image files in the folder
-        image_files = [
-            f for f in os.listdir(folder) if f.lower().endswith(image_extensions)
-        ]
+        image_files = [f for f in os.listdir(folder) if is_image_file(f)]
 
     # Iterate over the list of image files
     for image_file in image_files:
@@ -871,7 +1071,7 @@ def find_replace(
             f"No files with extension {caption_file_ext} were found in {folder_path}..."
         )
         log.warning(
-            "No files with extension {caption_file_ext} were found in {folder_path}..."
+            f"No files with extension {caption_file_ext} were found in {folder_path}..."
         )
         # Exit the function early
         return
@@ -940,6 +1140,33 @@ def color_aug_changed(color_aug):
         return gr.Checkbox(interactive=True)
 
 
+def train_inpainting_changed(train_inpainting):
+    """
+    Handles the change in the "Train inpainting model" checkbox.
+
+    Inpainting training generates masks randomly per training step from the
+    source image, so latent caching (which would freeze the latents) cannot
+    be used at the same time. When inpainting training is enabled, both
+    "Cache latents" and "Cache latents to disk" are forced off and disabled.
+
+    Args:
+        train_inpainting (bool): The new state of the "Train inpainting model" checkbox.
+
+    Returns:
+        Tuple[gr.Checkbox, gr.Checkbox]: New checkboxes for cache_latents and
+        cache_latents_to_disk with the appropriate value/interactive settings.
+    """
+    if train_inpainting:
+        msgbox(
+            'Disabling "Cache latents" and "Cache latents to disk" because "Train inpainting model" has been selected...'
+        )
+        return gr.Checkbox(value=False, interactive=False), gr.Checkbox(
+            value=False, interactive=False
+        )
+    else:
+        return gr.Checkbox(interactive=True), gr.Checkbox(interactive=True)
+
+
 def set_pretrained_model_name_or_path_input(
     pretrained_model_name_or_path, refresh_method=None
 ):
@@ -956,7 +1183,8 @@ def set_pretrained_model_name_or_path_input(
 
     Returns:
         tuple: A tuple containing the Dropdown widget, v2 checkbox, v_parameterization checkbox,
-               and sdxl checkbox.
+               sdxl checkbox, sd3 checkbox, flux1 checkbox, hunyuan_image checkbox, anima
+               checkbox, and lumina checkbox.
     """
     # Check if the given pretrained_model_name_or_path is in the list of SDXL models
     if pretrained_model_name_or_path in SDXL_MODELS:
@@ -966,6 +1194,9 @@ def set_pretrained_model_name_or_path_input(
         sdxl = gr.Checkbox(value=True, visible=False)
         sd3 = gr.Checkbox(value=False, visible=False)
         flux1 = gr.Checkbox(value=False, visible=False)
+        hunyuan_image = gr.Checkbox(value=False, visible=False)
+        anima = gr.Checkbox(value=False, visible=False)
+        lumina = gr.Checkbox(value=False, visible=False)
         return (
             gr.Dropdown(),
             v2,
@@ -973,6 +1204,9 @@ def set_pretrained_model_name_or_path_input(
             sdxl,
             sd3,
             flux1,
+            hunyuan_image,
+            anima,
+            lumina,
         )
 
     # Check if the given pretrained_model_name_or_path is in the list of V2 base models
@@ -983,6 +1217,9 @@ def set_pretrained_model_name_or_path_input(
         sdxl = gr.Checkbox(value=False, visible=False)
         sd3 = gr.Checkbox(value=False, visible=False)
         flux1 = gr.Checkbox(value=False, visible=False)
+        hunyuan_image = gr.Checkbox(value=False, visible=False)
+        anima = gr.Checkbox(value=False, visible=False)
+        lumina = gr.Checkbox(value=False, visible=False)
         return (
             gr.Dropdown(),
             v2,
@@ -990,6 +1227,9 @@ def set_pretrained_model_name_or_path_input(
             sdxl,
             sd3,
             flux1,
+            hunyuan_image,
+            anima,
+            lumina,
         )
 
     # Check if the given pretrained_model_name_or_path is in the list of V parameterization models
@@ -1002,6 +1242,9 @@ def set_pretrained_model_name_or_path_input(
         sdxl = gr.Checkbox(value=False, visible=False)
         sd3 = gr.Checkbox(value=False, visible=False)
         flux1 = gr.Checkbox(value=False, visible=False)
+        hunyuan_image = gr.Checkbox(value=False, visible=False)
+        anima = gr.Checkbox(value=False, visible=False)
+        lumina = gr.Checkbox(value=False, visible=False)
         return (
             gr.Dropdown(),
             v2,
@@ -1009,6 +1252,9 @@ def set_pretrained_model_name_or_path_input(
             sdxl,
             sd3,
             flux1,
+            hunyuan_image,
+            anima,
+            lumina,
         )
 
     # Check if the given pretrained_model_name_or_path is in the list of V1 models
@@ -1019,6 +1265,9 @@ def set_pretrained_model_name_or_path_input(
         sdxl = gr.Checkbox(value=False, visible=False)
         sd3 = gr.Checkbox(value=False, visible=False)
         flux1 = gr.Checkbox(value=False, visible=False)
+        hunyuan_image = gr.Checkbox(value=False, visible=False)
+        anima = gr.Checkbox(value=False, visible=False)
+        lumina = gr.Checkbox(value=False, visible=False)
         return (
             gr.Dropdown(),
             v2,
@@ -1026,6 +1275,9 @@ def set_pretrained_model_name_or_path_input(
             sdxl,
             sd3,
             flux1,
+            hunyuan_image,
+            anima,
+            lumina,
         )
 
     # Check if the model_list is set to 'custom'
@@ -1034,6 +1286,9 @@ def set_pretrained_model_name_or_path_input(
     sdxl = gr.Checkbox(visible=True)
     sd3 = gr.Checkbox(visible=True)
     flux1 = gr.Checkbox(visible=True)
+    hunyuan_image = gr.Checkbox(visible=True)
+    anima = gr.Checkbox(visible=True)
+    lumina = gr.Checkbox(visible=True)
 
     # Auto-detect model type if safetensors file path is given
     if pretrained_model_name_or_path.lower().endswith(".safetensors"):
@@ -1042,7 +1297,7 @@ def set_pretrained_model_name_or_path_input(
         sdxl = gr.Checkbox(value=detect.Is_SDXL(), visible=True)
         sd3 = gr.Checkbox(value=detect.Is_SD3(), visible=True)
         flux1 = gr.Checkbox(value=detect.Is_FLUX1(), visible=True)
-        #TODO: v_parameterization
+        # TODO: v_parameterization
 
     # If a refresh method is provided, use it to update the choices for the Dropdown widget
     if refresh_method is not None:
@@ -1058,12 +1313,81 @@ def set_pretrained_model_name_or_path_input(
         sdxl,
         sd3,
         flux1,
+        hunyuan_image,
+        anima,
+        lumina,
     )
 
 
 ###
 ### Gradio common GUI section
 ###
+
+
+def list_presets(path):
+    """The preset names in `path`: every `*.json` there, then the ones in its
+    `user_presets` folder (as `user_presets/<name>`), without the extension."""
+    json_files = [
+        os.path.splitext(file)[0]
+        for file in sorted(os.listdir(path))
+        if file.endswith(".json")
+    ]
+    user_presets_path = os.path.join(path, "user_presets")
+    if os.path.isdir(user_presets_path):
+        json_files += [
+            os.path.join("user_presets", os.path.splitext(file)[0])
+            for file in sorted(os.listdir(user_presets_path))
+            if file.endswith(".json")
+        ]
+    return json_files
+
+
+def resolve_lr_warmup_steps(lr_warmup, lr_warmup_steps):
+    """Resolve effective lr_warmup_steps from percent and absolute override.
+
+    Gradio / loaded configs may pass str, None, or empty values. Coerce both
+    inputs to numbers before comparison or arithmetic so train_model paths do
+    not raise TypeError (GH #3455).
+
+    Precedence matches historical train_model behavior:
+    1. If absolute override > 0, use int(override), or the float itself below 1
+       (a ratio of the train steps, as sd-scripts reads it); warn if percent
+       also set.
+    2. Else if percent != 0, return percent / 100 (fraction of total steps).
+    3. Else return 0.
+
+    Args:
+        lr_warmup: LR warmup as percent of total steps (0–100), any coercible type.
+        lr_warmup_steps: Absolute warmup steps override, any coercible type.
+
+    Returns:
+        int or float: Absolute override as int, or percent/100 as float, or 0.
+    """
+
+    def _as_float(value, default=0.0):
+        if value is None or value == "":
+            return default
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    warmup = _as_float(lr_warmup)
+    steps = _as_float(lr_warmup_steps)
+
+    if steps > 0:
+        # Below 1 it is a ratio of the train steps (sd-scripts int_or_float):
+        # int() would turn 0.1 into 0 warmup steps.
+        resolved = steps if steps < 1 else int(steps)
+        if warmup > 0:
+            log.warning(
+                "Both lr_warmup and lr_warmup_steps are set. "
+                "lr_warmup_steps will be used."
+            )
+        return resolved
+    if warmup != 0:
+        return warmup / 100
+    return 0
 
 
 def get_int_or_default(kwargs, key, default_value=0):
@@ -1177,9 +1501,7 @@ def run_cmd_advanced_training(run_cmd: list = [], **kwargs):
              command and additional parameters and flags tailored to the user's specifications for the training process
     """
     if "additional_parameters" in kwargs and kwargs["additional_parameters"] != "":
-        additional_parameters = kwargs["additional_parameters"].replace('"', "")
-        for arg in additional_parameters.split():
-            run_cmd.append(shlex.quote(arg))
+        run_cmd.extend(split_extra_args(kwargs["additional_parameters"]))
 
     if "max_data_loader_n_workers" in kwargs:
         max_data_loader_n_workers = kwargs.get("max_data_loader_n_workers")
@@ -1190,80 +1512,82 @@ def run_cmd_advanced_training(run_cmd: list = [], **kwargs):
     return run_cmd
 
 
-def verify_image_folder_pattern(folder_path: str) -> bool:
-    """
-    Verify the image folder pattern in the given folder path.
+# DreamBooth / LoRA / TI folder-mode concept dirs: <repeats>_<name>
+# Name may include letters, numbers, underscores, hyphens, and spaces
+# (see docs/image_folder_structure.md — e.g. "30_black mamba").
+_IMAGE_FOLDER_CONCEPT_PATTERN = re.compile(r"^\d+_.+$")
+_IMAGE_FOLDER_STRUCTURE_DOC = "docs/image_folder_structure.md"
 
-    Args:
-        folder_path (str): The path to the folder containing image folders.
+
+def verify_image_folder_pattern(
+    folder_path: str,
+    *,
+    headless: bool = False,
+    label: str = "Image folder",
+) -> bool:
+    """Verify DreamBooth-style ``N_name`` subfolders under ``folder_path``.
+
+    ``folder_path`` must be the **parent** of concept folders named
+    ``<repeats>_<name>`` (e.g. ``10_my_concept``), not the leaf folder that
+    contains the images. Empty ``folder_path`` is treated as "nothing to
+    check" (callers skip when a dataset TOML is used instead).
 
     Returns:
-        bool: True if the image folder pattern is valid, False otherwise.
+        True when the layout is valid (or path is empty); False otherwise.
+        On failure, logs and surfaces a user-facing message via
+        :func:`output_message`.
     """
-    # Initialize the return value to True
-    return_value = True
+    if folder_path is None or not str(folder_path).strip():
+        return True
 
-    # Log the start of the verification process
+    folder_path = str(folder_path).strip()
     log.info(f"Verifying image folder pattern of {folder_path}...")
 
-    # Check if the folder exists
+    parent_hint = (
+        f"{label} must be the parent of folders named <repeats>_<name> "
+        f"(e.g. 10_my_concept), not the folder that contains the images "
+        f"directly. See {_IMAGE_FOLDER_STRUCTURE_DOC}."
+    )
+
     if not os.path.isdir(folder_path):
-        # Log an error message if the folder does not exist
-        log.error(
-            f"...the provided path '{folder_path}' is not a valid folder. "
-            "Please follow the folder structure documentation found at docs\image_folder_structure.md ..."
+        msg = (
+            f"{label} preflight failed: '{folder_path}' is not a valid folder. "
+            f"{parent_hint}"
         )
-        # Return False to indicate that the folder pattern is not valid
+        log.error(msg)
+        output_message(msg=msg, headless=headless)
         return False
 
-    # Create a regular expression pattern to match the required sub-folder names
-    # The pattern should start with one or more digits (\d+) followed by an underscore (_)
-    # After the underscore, it should match one or more word characters (\w+), which can be letters, numbers, or underscores
-    # Example of a valid pattern matching name: 123_example_folder
-    pattern = r"^\d+_\w+"
-
-    # Get the list of sub-folders in the directory
     subfolders = [
-        os.path.join(folder_path, subfolder)
-        for subfolder in os.listdir(folder_path)
-        if os.path.isdir(os.path.join(folder_path, subfolder))
+        name
+        for name in os.listdir(folder_path)
+        if os.path.isdir(os.path.join(folder_path, name))
     ]
-
-    # Check the pattern of each sub-folder
-    matching_subfolders = [
-        subfolder
-        for subfolder in subfolders
-        if re.match(pattern, os.path.basename(subfolder))
+    matching = [
+        name for name in subfolders if _IMAGE_FOLDER_CONCEPT_PATTERN.match(name)
     ]
+    non_matching = [name for name in subfolders if name not in matching]
 
-    # Print non-matching sub-folders
-    non_matching_subfolders = set(subfolders) - set(matching_subfolders)
-    if non_matching_subfolders:
-        # Log an error message if any sub-folders do not match the pattern
-        log.error(
-            f"...the following folders do not match the required pattern <number>_<text>: {', '.join(non_matching_subfolders)}"
+    if not matching:
+        detail = (
+            f"Found subfolders that do not match <repeats>_<name>: "
+            f"{', '.join(non_matching)}. "
+            if non_matching
+            else "No concept subfolders found. "
         )
-        # Log an error message suggesting to follow the folder structure documentation
-        log.error(
-            f"...please follow the folder structure documentation found at docs\image_folder_structure.md ..."
-        )
-        # Return False to indicate that the folder pattern is not valid
+        msg = f"{label} preflight failed for '{folder_path}'. {detail}{parent_hint}"
+        log.error(msg)
+        output_message(msg=msg, headless=headless)
         return False
 
-    # Check if no sub-folders exist
-    if not matching_subfolders:
-        # Log an error message if no image folders are found
-        log.error(
-            f"...no image folders found in {folder_path}. "
-            "Please follow the folder structure documentation found at docs\image_folder_structure.md ..."
+    if non_matching:
+        log.warning(
+            f"...ignoring non-matching subfolders under {folder_path}: "
+            f"{', '.join(non_matching)}"
         )
-        # Return False to indicate that the folder pattern is not valid
-        return False
 
-    # Log the successful verification
-    log.info(f"...valid")
-    # Return True to indicate that the folder pattern is valid
-    return return_value
+    log.info(f"...valid ({len(matching)} concept folder(s))")
+    return True
 
 
 def SaveConfigFile(
@@ -1284,10 +1608,11 @@ def SaveConfigFile(
         exclusion (list): List of keys to exclude from saving. Defaults to ["file_path", "save_as", "headless", "print_only"].
     """
     # Return the values of the variables as a dictionary
+    # Secrets (HF token, wandb key, ...) are never written to a saved config.
     variables = {
-        name: value
+        name: saved_value(name, value)
         for name, value in sorted(parameters, key=lambda x: x[0])
-        if name not in exclusion
+        if name not in exclusion and not is_secret_key(name)
     }
 
     # Check if the folder path for the file_path is valid
@@ -1303,6 +1628,29 @@ def SaveConfigFile(
     # Save the data to the specified JSON file
     with open(file_path, "w", encoding="utf-8") as file:
         json.dump(variables, file, indent=2)
+
+
+def try_save_training_config(
+    parameters,
+    file_path: str,
+    *,
+    headless: bool = False,
+    exclusion: list = None,
+) -> bool:
+    """Save training JSON via :func:`SaveConfigFile`; surface OSError to the user.
+
+    Returns True on success, False after logging and messaging on write failure.
+    """
+    if exclusion is None:
+        exclusion = ["file_path", "save_as", "headless", "print_only"]
+    try:
+        SaveConfigFile(parameters=parameters, file_path=file_path, exclusion=exclusion)
+        return True
+    except OSError as exc:
+        msg = f"Failed to write training config {file_path}: {exc}"
+        log.error(msg)
+        output_message(msg=msg, headless=headless)
+        return False
 
 
 def save_to_file(content):
@@ -1327,16 +1675,13 @@ def save_to_file(content):
     try:
         with open(file_path, "a", encoding="utf-8") as file:
             file.write(content + "\n")
-    except IOError as e:
+    except OSError as e:
         print(f"Error: Could not write to file - {e}")
     except OSError as e:
         print(f"Error: Could not create 'logs' directory - {e}")
 
 
-def check_duplicate_filenames(
-    folder_path: str,
-    image_extension: list = [".gif", ".png", ".jpg", ".jpeg", ".webp"],
-) -> None:
+def check_duplicate_filenames(folder_path: str) -> None:
     """
     Checks for duplicate image filenames in a given folder path.
 
@@ -1346,8 +1691,6 @@ def check_duplicate_filenames(
 
     Args:
         folder_path (str): The path to the folder containing image files.
-        image_extension (list, optional): List of image file extensions to consider.
-            Defaults to [".gif", ".png", ".jpg", ".jpeg", ".webp"].
     """
     # Initialize a flag to track if duplicates are found
     duplicate = False
@@ -1364,11 +1707,9 @@ def check_duplicate_filenames(
 
         # Process each file in the current directory
         for file in files:
-            # Split the filename and extension
-            filename, extension = os.path.splitext(file)
-
-            # Check if the extension is in the list of image extensions
-            if extension.lower() in image_extension:
+            # Only images the trainer reads can clash
+            if is_image_file(file):
+                filename = os.path.splitext(file)[0]
                 # Construct the full path to the file
                 full_path = os.path.join(root, file)
 
@@ -1396,7 +1737,7 @@ def check_duplicate_filenames(
 
 
 def validate_file_path(file_path: str) -> bool:
-    if file_path == "":
+    if not file_path:
         return True
     msg = f"Validating {file_path} existence..."
     if not os.path.isfile(file_path):
@@ -1411,7 +1752,7 @@ def validate_folder_path(
     can_be_written_to: bool = False,
     create_if_not_exists: bool = False,
 ) -> bool:
-    if folder_path == "":
+    if not folder_path:
         return True
     msg = f"Validating {folder_path} existence{' and writability' if can_be_written_to else ''}..."
     if not os.path.isdir(folder_path):
@@ -1429,6 +1770,83 @@ def validate_folder_path(
     return True
 
 
+def require_writable_directory(
+    folder_path: str,
+    *,
+    label: str = "Output directory",
+    headless: bool = False,
+    create_if_not_exists: bool = True,
+) -> bool:
+    """Require a non-empty, writable directory; surface a user-facing message on failure.
+
+    Unlike :func:`validate_folder_path`, an empty path is rejected (required for
+    training output dirs). Creates the directory when missing if requested.
+    """
+    if folder_path is None or not str(folder_path).strip():
+        msg = f"{label} is required"
+        log.error(msg)
+        output_message(msg=msg, headless=headless)
+        return False
+
+    folder_path = str(folder_path).strip()
+    msg = f"Validating {folder_path} existence and writability..."
+    try:
+        if not os.path.isdir(folder_path):
+            if create_if_not_exists:
+                os.makedirs(folder_path)
+                log.info(f"{msg} SUCCESS (created)")
+                return True
+            fail = f"{label} does not exist: {folder_path}"
+            log.error(fail)
+            output_message(msg=fail, headless=headless)
+            return False
+        if not os.access(folder_path, os.W_OK):
+            fail = f"{label} is not writable: {folder_path}"
+            log.error(fail)
+            output_message(msg=fail, headless=headless)
+            return False
+    except OSError as exc:
+        fail = f"{label} is not usable ({folder_path}): {exc}"
+        log.error(fail)
+        output_message(msg=fail, headless=headless)
+        return False
+
+    log.info(f"{msg} SUCCESS")
+    return True
+
+
+def join_config_path(base_dir: str, filename: str) -> str:
+    """Join a config filename under ``base_dir``.
+
+    Raises ``ValueError`` if ``base_dir`` is empty/whitespace so callers never
+    build a root-absolute path like ``/config_….toml`` from an empty output dir.
+    """
+    if base_dir is None or not str(base_dir).strip():
+        raise ValueError("base directory must not be empty")
+    if not filename or not str(filename).strip():
+        raise ValueError("filename must not be empty")
+    return os.path.join(str(base_dir).strip(), str(filename).strip())
+
+
+def write_toml_config(path: str, data: dict, headless: bool = False) -> bool:
+    """Write ``data`` as TOML to ``path``. On OSError, log + user message; return False."""
+    try:
+        with open(path, "w", encoding="utf-8") as toml_file:
+            dump_toml(data, toml_file)
+        return True
+    except OSError as exc:
+        msg = f"Failed to write config file {path}: {exc}"
+        log.error(msg)
+        output_message(msg=msg, headless=headless)
+        return False
+
+
+def max_token_length_arg(value) -> int | None:
+    """The value for sd-scripts' --max_token_length: 75 is its default, so emit nothing."""
+    value = int(value)
+    return value if value > 75 else None
+
+
 def validate_toml_file(file_path: str) -> bool:
     if file_path == "":
         return True
@@ -1439,7 +1857,7 @@ def validate_toml_file(file_path: str) -> bool:
 
     try:
         toml.load(file_path)
-    except:
+    except Exception:
         log.error(f"{msg} FAILED: is not a valid toml file.")
         return False
     log.info(f"{msg} SUCCESS")
@@ -1495,7 +1913,7 @@ def is_file_writable(file_path: str) -> bool:
             pass
         # If the file can be opened, it is considered writable
         return True
-    except IOError as e:
+    except OSError as e:
         # If an IOError occurs, the file cannot be written to
         log.info(f"Error: {e}. File '{file_path}' is not writable.")
         return False
@@ -1506,18 +1924,28 @@ def print_command_and_toml(run_cmd, tmpfilename):
         "Here is the trainer command as a reference. It will not be executed:\n"
     )
     # Reconstruct the safe command string for display
-    command_to_run = " ".join(run_cmd)
+    command_to_run = redact_command(run_cmd)
 
     print(command_to_run)
-    print("")
+    print()
 
     log.info(f"Showing toml config file: {tmpfilename}")
-    print("")
+    print()
     with open(tmpfilename, "r", encoding="utf-8") as toml_file:
-        log.info(toml_file.read())
+        log.info(redact_toml_text(toml_file.read()))
     log.info(f"end of toml config file: {tmpfilename}")
 
     save_to_file(command_to_run)
+
+
+def validate_extra_args(boxes: dict, headless: bool = False) -> bool:
+    """True when every argument box (`{"Label": text}`) can be split into
+    arguments. An unclosed quote is shown to the user and the run must not start."""
+    msg = extra_args_problem(boxes)
+    if msg:
+        log.error(msg)
+        output_message(msg=msg, headless=headless)
+    return msg is None
 
 
 def validate_args_setting(input_string):
@@ -1525,7 +1953,9 @@ def validate_args_setting(input_string):
     # - Empty string is valid
     # - Single or multiple key/value pairs with exactly one space between pairs
     # - No spaces around '=' and no spaces within keys or values
-    pattern = r"^(\S+=\S+)( \S+=\S+)*$|^$"
+    # - Keys cannot contain '=' (the first '=' splits key from value); this keeps
+    #   the pattern unambiguous so it cannot backtrack exponentially (ReDoS).
+    pattern = r"^([^\s=]+=\S+)( [^\s=]+=\S+)*$|^$"
     if re.match(pattern, input_string):
         return True
     else:
@@ -1536,14 +1966,70 @@ def validate_args_setting(input_string):
         return False
 
 
+SAGEATTN_TRAINING_PROBLEM = (
+    "Attention mode 'sageattn' is inference only: sd-scripts does not support it "
+    "for training, and the loss rises. Pick torch, xformers (with Split Attention) "
+    "or flash."
+)
+
+
+def effective_attn_mode(configured, extra_text: str):
+    """`attn_mode` once the Additional parameters are applied. They come after the
+    config, so the last --attn_mode wins, as in argparse. An unclosed quote is left
+    for validate_extra_args to report."""
+    try:
+        tokens = split_extra_args(extra_text)
+    except ExtraArgsError:
+        return configured
+    mode = configured
+    for i, token in enumerate(tokens):
+        if token == "--attn_mode" and i + 1 < len(tokens):
+            mode = tokens[i + 1]
+        elif token.startswith("--attn_mode="):
+            mode = token.partition("=")[2]
+    return mode
+
+
+def training_attn_mode_problem(attn_mode) -> str:
+    """Why `attn_mode` cannot train, or "". sd-scripts documents sageattn as inference-only."""
+    return SAGEATTN_TRAINING_PROBLEM if attn_mode == "sageattn" else ""
+
+
+def validate_training_attn_mode(attn_mode) -> bool:
+    problem = training_attn_mode_problem(attn_mode)
+    if problem:
+        log.error(problem)
+        gr.Warning(problem)
+        return False
+    return True
+
+
 def setup_environment():
     env = os.environ.copy()
     env["PYTHONPATH"] = (
         rf"{scriptdir}{os.pathsep}{scriptdir}/sd-scripts{os.pathsep}{env.get('PYTHONPATH', '')}"
     )
     env["TF_ENABLE_ONEDNN_OPTS"] = "0"
+    # Quiet TensorFlow C++ INFO (oneDNN notices) if TF is installed (WD14 Keras path).
+    env.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
     if os.name == "nt":
         env["XFORMERS_FORCE_DISABLE_TRITON"] = "1"
+        # Windows torch builds without libuv fail the distributed store setup
+        # ("use_libuv was requested but PyTorch was built without libuv", #3295).
+        env.setdefault("USE_LIBUV", "0")
+        # The trainers print Japanese messages; with stdout piped, Windows Python falls back
+        # to the ANSI code page and dies with UnicodeEncodeError (gui-uv.bat sets this only
+        # for the GUI itself, #3598).
+        env.setdefault("PYTHONUTF8", "1")
 
     return env
+
+
+def warn_zero_ratio_loras(models, ratios, names="ABCD"):
+    """Log a warning for each selected LoRA whose merge ratio is 0 (it adds nothing)."""
+    for name, model, ratio in zip(names, models, ratios):
+        if model and ratio == 0:
+            log.warning(
+                f"LoRA {name} is selected but its merge ratio is 0: it will have no effect."
+            )

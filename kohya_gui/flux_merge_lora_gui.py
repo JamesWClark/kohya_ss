@@ -1,11 +1,10 @@
 # Standard library imports
 import os
-import subprocess
 import sys
-import json
 
 # Third-party imports
 import gradio as gr
+from safetensors import SafetensorError, safe_open
 
 # Local module imports
 from .common_gui import (
@@ -15,7 +14,9 @@ from .common_gui import (
     list_files,
     create_refresh_button,
     setup_environment,
+    warn_zero_ratio_loras,
 )
+from .class_tool_runner import ToolRunner
 from .custom_logging import setup_logging
 
 # Set up logging
@@ -24,9 +25,65 @@ log = setup_logging()
 folder_symbol = "\U0001f4c2"  # 📂
 refresh_symbol = "\U0001f504"  # 🔄
 save_style_symbol = "\U0001f4be"  # 💾
-document_symbol = "\U0001F4C4"  # 📄
+document_symbol = "\U0001f4c4"  # 📄
 
 PYTHON = sys.executable
+
+runner = ToolRunner()
+
+# How a LoRA names its keys. sd-scripts reads each naming with its own merge code
+# (--diffusers or not); with the wrong one it skips every key and still reports success.
+KOHYA_KEYS = ("lora_unet_", "lora_te")
+DIFFUSERS_KEYS = (
+    "transformer.",
+    "diffusion_model.",
+    "double_blocks.",
+    "single_blocks.",
+)
+
+
+def lora_keys(path):
+    if not path.endswith(".safetensors"):
+        raise ValueError(f"{path} is not a .safetensors file")
+    try:
+        with safe_open(path, framework="numpy") as f:
+            return list(f.keys())
+    except (OSError, SafetensorError) as e:
+        raise ValueError(f"cannot read {path}: {e}") from e
+
+
+def needs_diffusers_flag(flux_model, lora_models):
+    """Whether this merge needs sd-scripts' --diffusers. Raises ValueError, with the
+    reason for the user, when the merge would fail or leave a LoRA out."""
+    keys = {path: lora_keys(path) for path in lora_models}
+    if not flux_model:
+        for path, names in keys.items():
+            if any(".lora_A." in name for name in names):
+                raise ValueError(
+                    f"{path} is in Diffusers (PEFT) format, which can only be merged "
+                    "into a FLUX model: select one"
+                )
+        return False
+
+    formats = set()
+    for path, names in keys.items():
+        found = {
+            diffusers
+            for diffusers, prefixes in ((False, KOHYA_KEYS), (True, DIFFUSERS_KEYS))
+            if any(name.startswith(prefixes) for name in names)
+        }
+        if not found:
+            raise ValueError(
+                f"{path} is not a FLUX LoRA this tool can merge (its keys look like "
+                f"{names[:1]})"
+            )
+        formats |= found
+    if len(formats) > 1:
+        raise ValueError(
+            "the LoRA keys mix the kohya and Diffusers formats: merge LoRAs of one "
+            "format first, then merge the others into the saved model"
+        )
+    return True in formats
 
 
 def check_model(model):
@@ -36,6 +93,23 @@ def check_model(model):
         log.info(f"The provided {model} is not a file")
         return False
     return True
+
+
+def text_encoder_error(diffusers, clip_l, clip_l_save_to, t5xxl, t5xxl_save_to):
+    """Why the --clip_l / --t5xxl options cannot run as given, or None. sd-scripts
+    asserts the same rules, after loading the models."""
+    if diffusers and (clip_l or t5xxl):
+        return (
+            "clip_l and t5xxl cannot be merged with Diffusers (PEFT) format LoRAs: "
+            "use kohya format LoRAs"
+        )
+    for name, model, save_to in (
+        ("clip_l", clip_l, clip_l_save_to),
+        ("t5xxl", t5xxl, t5xxl_save_to),
+    ):
+        if bool(model) != bool(save_to):
+            return f"set both the {name} model and where to save the merged {name}"
+    return None
 
 
 def verify_conditions(flux_model, lora_models):
@@ -51,17 +125,6 @@ class GradioFluxMergeLoRaTab:
     def __init__(self, headless=False):
         self.headless = headless
         self.build_tab()
-
-    def save_inputs_to_json(self, file_path, inputs):
-        with open(file_path, "w", encoding="utf-8") as file:
-            json.dump(inputs, file)
-        log.info(f"Saved inputs to {file_path}")
-
-    def load_inputs_from_json(self, file_path):
-        with open(file_path, "r", encoding="utf-8") as file:
-            inputs = json.load(file)
-        log.info(f"Loaded inputs from {file_path}")
-        return inputs
 
     def build_tab(self):
         current_flux_model_dir = os.path.join(scriptdir, "outputs")
@@ -95,7 +158,7 @@ class GradioFluxMergeLoRaTab:
 
             with gr.Group(), gr.Row():
                 flux_model = gr.Dropdown(
-                    label="FLUX Model (Optional. FLUX model path, if you want to merge it with LoRA files via the 'concat' method)",
+                    label="FLUX Model (Optional. Leave empty to merge the LoRAs with each other)",
                     interactive=True,
                     choices=[""] + list_flux_models(current_flux_model_dir),
                     value="",
@@ -195,8 +258,8 @@ class GradioFluxMergeLoRaTab:
 
             with gr.Row():
                 ratio_a = gr.Slider(
-                    label="Model A merge ratio (eg: 0.5 mean 50%)",
-                    minimum=0,
+                    label="Model A merge ratio (eg: 0.5 mean 50%, negative subtracts)",
+                    minimum=-2,
                     maximum=2,
                     step=0.01,
                     value=0.0,
@@ -204,8 +267,8 @@ class GradioFluxMergeLoRaTab:
                 )
 
                 ratio_b = gr.Slider(
-                    label="Model B merge ratio (eg: 0.5 mean 50%)",
-                    minimum=0,
+                    label="Model B merge ratio (eg: 0.5 mean 50%, negative subtracts)",
+                    minimum=-2,
                     maximum=2,
                     step=0.01,
                     value=0.0,
@@ -279,8 +342,8 @@ class GradioFluxMergeLoRaTab:
 
             with gr.Row():
                 ratio_c = gr.Slider(
-                    label="Model C merge ratio (eg: 0.5 mean 50%)",
-                    minimum=0,
+                    label="Model C merge ratio (eg: 0.5 mean 50%, negative subtracts)",
+                    minimum=-2,
                     maximum=2,
                     step=0.01,
                     value=0.0,
@@ -288,8 +351,8 @@ class GradioFluxMergeLoRaTab:
                 )
 
                 ratio_d = gr.Slider(
-                    label="Model D merge ratio (eg: 0.5 mean 50%)",
-                    minimum=0,
+                    label="Model D merge ratio (eg: 0.5 mean 50%, negative subtracts)",
+                    minimum=-2,
                     maximum=2,
                     step=0.01,
                     value=0.0,
@@ -342,6 +405,112 @@ class GradioFluxMergeLoRaTab:
                     show_progress=False,
                 )
 
+            with gr.Group(), gr.Row():
+                clip_l = gr.Dropdown(
+                    label="clip_l model (Optional. Merge the text encoder LoRA into it)",
+                    interactive=True,
+                    choices=[""] + list_flux_models(current_flux_model_dir),
+                    value="",
+                    allow_custom_value=True,
+                )
+                clip_l_file = gr.Button(
+                    folder_symbol,
+                    elem_id="open_folder_small",
+                    elem_classes=["tool"],
+                    visible=(not self.headless),
+                )
+                clip_l_file.click(
+                    get_file_path,
+                    inputs=[clip_l, flux_ext, flux_ext_name],
+                    outputs=clip_l,
+                    show_progress=False,
+                )
+                clip_l.change(
+                    fn=lambda path: gr.Dropdown(choices=[""] + list_flux_models(path)),
+                    inputs=clip_l,
+                    outputs=clip_l,
+                    show_progress=False,
+                )
+                clip_l_save_to = gr.Dropdown(
+                    label="Save clip_l to (required with a clip_l model)",
+                    interactive=True,
+                    choices=[""] + list_save_to(current_save_dir),
+                    value="",
+                    allow_custom_value=True,
+                )
+                button_clip_l_save_to = gr.Button(
+                    folder_symbol,
+                    elem_id="open_folder_small",
+                    elem_classes=["tool"],
+                    visible=(not self.headless),
+                )
+                button_clip_l_save_to.click(
+                    get_saveasfilename_path,
+                    inputs=[clip_l_save_to, lora_ext, lora_ext_name],
+                    outputs=clip_l_save_to,
+                    show_progress=False,
+                )
+
+                clip_l_save_to.change(
+                    fn=lambda path: gr.Dropdown(choices=[""] + list_save_to(path)),
+                    inputs=clip_l_save_to,
+                    outputs=clip_l_save_to,
+                    show_progress=False,
+                )
+
+            with gr.Group(), gr.Row():
+                t5xxl = gr.Dropdown(
+                    label="t5xxl model (Optional. Merge the text encoder LoRA into it)",
+                    interactive=True,
+                    choices=[""] + list_flux_models(current_flux_model_dir),
+                    value="",
+                    allow_custom_value=True,
+                )
+                t5xxl_file = gr.Button(
+                    folder_symbol,
+                    elem_id="open_folder_small",
+                    elem_classes=["tool"],
+                    visible=(not self.headless),
+                )
+                t5xxl_file.click(
+                    get_file_path,
+                    inputs=[t5xxl, flux_ext, flux_ext_name],
+                    outputs=t5xxl,
+                    show_progress=False,
+                )
+                t5xxl.change(
+                    fn=lambda path: gr.Dropdown(choices=[""] + list_flux_models(path)),
+                    inputs=t5xxl,
+                    outputs=t5xxl,
+                    show_progress=False,
+                )
+                t5xxl_save_to = gr.Dropdown(
+                    label="Save t5xxl to (required with a t5xxl model)",
+                    interactive=True,
+                    choices=[""] + list_save_to(current_save_dir),
+                    value="",
+                    allow_custom_value=True,
+                )
+                button_t5xxl_save_to = gr.Button(
+                    folder_symbol,
+                    elem_id="open_folder_small",
+                    elem_classes=["tool"],
+                    visible=(not self.headless),
+                )
+                button_t5xxl_save_to.click(
+                    get_saveasfilename_path,
+                    inputs=[t5xxl_save_to, lora_ext, lora_ext_name],
+                    outputs=t5xxl_save_to,
+                    show_progress=False,
+                )
+
+                t5xxl_save_to.change(
+                    fn=lambda path: gr.Dropdown(choices=[""] + list_save_to(path)),
+                    inputs=t5xxl_save_to,
+                    outputs=t5xxl_save_to,
+                    show_progress=False,
+                )
+
             with gr.Row():
                 loading_device = gr.Dropdown(
                     label="Loading device",
@@ -360,9 +529,10 @@ class GradioFluxMergeLoRaTab:
                 concat = gr.Checkbox(label="Concat LoRA", value=False)
                 shuffle = gr.Checkbox(label="Shuffle LoRA weights", value=False)
                 no_metadata = gr.Checkbox(label="Don't save metadata", value=False)
-                diffusers  = gr.Checkbox(label="Diffusers LoRA", value=False)
 
-            merge_button = gr.Button("Merge model")
+            with gr.Row():
+                merge_button = gr.Button("Merge model")
+                runner.stop_button()
 
             merge_button.click(
                 self.merge_flux_lora,
@@ -384,7 +554,10 @@ class GradioFluxMergeLoRaTab:
                     concat,
                     shuffle,
                     no_metadata,
-                    diffusers,
+                    clip_l,
+                    clip_l_save_to,
+                    t5xxl,
+                    t5xxl_save_to,
                 ],
                 show_progress=False,
             )
@@ -408,7 +581,10 @@ class GradioFluxMergeLoRaTab:
         concat,
         shuffle,
         no_metadata,
-        difffusers,
+        clip_l="",
+        clip_l_save_to="",
+        t5xxl="",
+        t5xxl_save_to="",
     ):
         log.info("Merge FLUX LoRA...")
         models = [
@@ -418,7 +594,11 @@ class GradioFluxMergeLoRaTab:
             lora_d_model,
         ]
         lora_models = [model for model in models if model]
-        ratios = [ratio for model, ratio in zip(models, [ratio_a, ratio_b, ratio_c, ratio_d]) if model]
+        ratios = [
+            ratio
+            for model, ratio in zip(models, [ratio_a, ratio_b, ratio_c, ratio_d])
+            if model
+        ]
 
         # if not verify_conditions(flux_model, lora_models):
         #     log.info(
@@ -426,22 +606,44 @@ class GradioFluxMergeLoRaTab:
         #     )
         #     return
 
-        for model in [flux_model] + lora_models:
+        for model in [flux_model, clip_l, t5xxl] + lora_models:
             if not check_model(model):
                 return
+
+        try:
+            diffusers = needs_diffusers_flag(flux_model, lora_models)
+        except ValueError as e:
+            log.error(f"Not merging: {e}.")
+            return
+
+        error = text_encoder_error(
+            diffusers, clip_l, clip_l_save_to, t5xxl, t5xxl_save_to
+        )
+        if error:
+            log.error(f"Not merging: {error}.")
+            return
+
+        warn_zero_ratio_loras(models, [ratio_a, ratio_b, ratio_c, ratio_d])
 
         run_cmd = [rf"{PYTHON}", rf"{scriptdir}/sd-scripts/networks/flux_merge_lora.py"]
 
         if flux_model:
             run_cmd.extend(["--flux_model", rf"{flux_model}"])
 
-        run_cmd.extend([
-            "--save_precision", save_precision,
-            "--precision", precision,
-            "--save_to", rf"{save_to}",
-            "--loading_device", loading_device,
-            "--working_device", working_device,
-        ])
+        run_cmd.extend(
+            [
+                "--save_precision",
+                save_precision,
+                "--precision",
+                precision,
+                "--save_to",
+                rf"{save_to}",
+                "--loading_device",
+                loading_device,
+                "--working_device",
+                working_device,
+            ]
+        )
 
         if lora_models:
             run_cmd.append("--models")
@@ -455,7 +657,15 @@ class GradioFluxMergeLoRaTab:
             run_cmd.append("--shuffle")
         if no_metadata:
             run_cmd.append("--no_metadata")
-        if difffusers:
+        for flag, value in (
+            ("--clip_l", clip_l),
+            ("--clip_l_save_to", clip_l_save_to),
+            ("--t5xxl", t5xxl),
+            ("--t5xxl_save_to", t5xxl_save_to),
+        ):
+            if value:
+                run_cmd.extend([flag, rf"{value}"])
+        if diffusers:
             run_cmd.append("--diffusers")
 
         env = setup_environment()
@@ -465,6 +675,5 @@ class GradioFluxMergeLoRaTab:
         log.info(f"Executing command: {command_to_run}")
 
         # Run the command in the sd-scripts folder context
-        subprocess.run(run_cmd, env=env)
-
-        log.info("Done merging...")
+        returncode = runner.run(run_cmd, env=env)
+        runner.report(log, returncode, "merging")

@@ -3,29 +3,42 @@ import json
 import math
 import os
 import time
-import toml
 
 import sys
 from datetime import datetime
 from .common_gui import (
     check_if_model_exist,
+    list_presets,
     color_aug_changed,
     get_any_file_path,
     get_executable_path,
+    max_token_length_arg,
     get_file_path,
     get_saveasfile_path,
+    join_config_path,
     output_message,
     print_command_and_toml,
+    require_writable_directory,
+    describe_max_train,
+    resolve_lr_warmup_steps,
+    resolve_max_train_epochs,
     run_cmd_advanced_training,
     SaveConfigFile,
     scriptdir,
+    train_inpainting_changed,
+    try_save_training_config,
     update_my_data,
     validate_file_path,
     validate_folder_path,
     validate_model_path,
     validate_toml_file,
     validate_args_setting,
+    effective_attn_mode,
+    validate_training_attn_mode,
+    validate_extra_args,
+    verify_image_folder_pattern,
     setup_environment,
+    write_toml_config,
 )
 from .class_accelerate_launch import AccelerateLaunch
 from .class_configuration_file import ConfigurationFile
@@ -39,10 +52,14 @@ from .class_command_executor import CommandExecutor
 from .class_tensorboard import TensorboardManager
 from .class_sample_images import SampleImages, create_prompt_file
 from .class_lora_tab import LoRATools
+from .guides_gui import gradio_guides
 from .class_huggingface import HuggingFace
 from .class_metadata import MetaData
 from .class_gui_config import KohyaSSGUIConfig
 from .class_flux1 import flux1Training
+from .class_hunyuan_image import hunyuanImageTraining
+from .class_anima import animaTraining
+from .class_lumina import luminaTraining
 
 from .dreambooth_folder_creation_gui import (
     gradio_dreambooth_folder_creation_tab,
@@ -59,8 +76,20 @@ executor = None
 
 # Setup huggingface
 huggingface = None
-use_shell = False
 train_state_value = time.time()
+
+# Populated by lora_tab() with the (param_name, component) pairs backing
+# settings_list, in the same order as train_model's/save_configuration's/
+# open_configuration's shared keyword-argument order. Exposed at module level
+# so tests can assert it stays in sync without rebuilding the whole GUI.
+last_built_field_registry = None
+
+# Populated by lora_tab() with the dict-keyed adapter callables wired to the
+# train/save/load/preset buttons (GH #3543 M2). Exposed at module level so
+# tests can invoke the real .click()-bound callables directly instead of
+# calling train_model/save_configuration/open_configuration themselves,
+# exercising the same component-identity lookup the Gradio wiring uses.
+last_built_gui_entries = None
 
 document_symbol = "\U0001f4c4"  # 📄
 
@@ -109,6 +138,7 @@ def save_configuration(
     seed,
     cache_latents,
     cache_latents_to_disk,
+    train_inpainting,
     caption_extension,
     enable_bucket,
     stop_text_encoder_training,
@@ -267,6 +297,7 @@ def save_configuration(
     # Flux1
     flux1_cache_text_encoder_outputs,
     flux1_cache_text_encoder_outputs_to_disk,
+    model_type,
     ae,
     clip_l,
     t5xxl,
@@ -286,6 +317,8 @@ def save_configuration(
     blocks_to_swap,
     single_blocks_to_swap,
     double_blocks_to_swap,
+    show_timesteps,
+    show_timesteps_resolution,
     img_attn_dim,
     img_mlp_dim,
     img_mod_dim,
@@ -320,6 +353,63 @@ def save_configuration(
     sd3_text_encoder_batch_size,
     weighting_scheme,
     sd3_checkbox,
+    # HunyuanImage-2.1 parameters
+    hunyuan_image_cache_text_encoder_outputs,
+    hunyuan_image_cache_text_encoder_outputs_to_disk,
+    hunyuan_text_encoder,
+    hunyuan_byt5,
+    hunyuan_vae,
+    hunyuan_discrete_flow_shift,
+    hunyuan_model_prediction_type,
+    hunyuan_timestep_sampling,
+    hunyuan_sigmoid_scale,
+    hunyuan_attn_mode,
+    hunyuan_split_attn,
+    hunyuan_fp8_scaled,
+    hunyuan_fp8_vl,
+    hunyuan_text_encoder_cpu,
+    hunyuan_vae_chunk_size,
+    hunyuan_image_checkbox,
+    # Anima parameters
+    anima_cache_text_encoder_outputs,
+    anima_cache_text_encoder_outputs_to_disk,
+    anima_qwen3,
+    anima_vae,
+    anima_llm_adapter_path,
+    anima_t5_tokenizer_path,
+    anima_discrete_flow_shift,
+    anima_timestep_sampling,
+    anima_sigmoid_scale,
+    anima_qwen3_max_token_length,
+    anima_t5_max_token_length,
+    anima_attn_mode,
+    anima_split_attn,
+    anima_vae_chunk_size,
+    anima_vae_disable_cache,
+    anima_unsloth_offload_checkpointing,
+    anima_qwen_image_vae_2d,
+    anima_compile,
+    anima_torch_compile,
+    anima_compile_backend,
+    anima_compile_mode,
+    anima_compile_dynamic,
+    anima_compile_fullgraph,
+    anima_compile_cache_size_limit,
+    anima_checkbox,
+    # Lumina Image 2.0 parameters
+    lumina_cache_text_encoder_outputs,
+    lumina_cache_text_encoder_outputs_to_disk,
+    lumina_gemma2,
+    lumina_ae,
+    lumina_discrete_flow_shift,
+    lumina_model_prediction_type,
+    lumina_timestep_sampling,
+    lumina_sigmoid_scale,
+    lumina_gemma2_max_token_length,
+    lumina_system_prompt,
+    lumina_use_flash_attn,
+    lumina_use_sage_attn,
+    lumina_checkbox,
 ):
     # Get list of function parameters and values
     parameters = list(locals().items())
@@ -395,6 +485,7 @@ def open_configuration(
     seed,
     cache_latents,
     cache_latents_to_disk,
+    train_inpainting,
     caption_extension,
     enable_bucket,
     stop_text_encoder_training,
@@ -553,6 +644,7 @@ def open_configuration(
     # Flux1
     flux1_cache_text_encoder_outputs,
     flux1_cache_text_encoder_outputs_to_disk,
+    model_type,
     ae,
     clip_l,
     t5xxl,
@@ -572,6 +664,8 @@ def open_configuration(
     blocks_to_swap,
     single_blocks_to_swap,
     double_blocks_to_swap,
+    show_timesteps,
+    show_timesteps_resolution,
     img_attn_dim,
     img_mlp_dim,
     img_mod_dim,
@@ -606,6 +700,63 @@ def open_configuration(
     sd3_text_encoder_batch_size,
     weighting_scheme,
     sd3_checkbox,
+    # HunyuanImage-2.1 parameters
+    hunyuan_image_cache_text_encoder_outputs,
+    hunyuan_image_cache_text_encoder_outputs_to_disk,
+    hunyuan_text_encoder,
+    hunyuan_byt5,
+    hunyuan_vae,
+    hunyuan_discrete_flow_shift,
+    hunyuan_model_prediction_type,
+    hunyuan_timestep_sampling,
+    hunyuan_sigmoid_scale,
+    hunyuan_attn_mode,
+    hunyuan_split_attn,
+    hunyuan_fp8_scaled,
+    hunyuan_fp8_vl,
+    hunyuan_text_encoder_cpu,
+    hunyuan_vae_chunk_size,
+    hunyuan_image_checkbox,
+    # Anima parameters
+    anima_cache_text_encoder_outputs,
+    anima_cache_text_encoder_outputs_to_disk,
+    anima_qwen3,
+    anima_vae,
+    anima_llm_adapter_path,
+    anima_t5_tokenizer_path,
+    anima_discrete_flow_shift,
+    anima_timestep_sampling,
+    anima_sigmoid_scale,
+    anima_qwen3_max_token_length,
+    anima_t5_max_token_length,
+    anima_attn_mode,
+    anima_split_attn,
+    anima_vae_chunk_size,
+    anima_vae_disable_cache,
+    anima_unsloth_offload_checkpointing,
+    anima_qwen_image_vae_2d,
+    anima_compile,
+    anima_torch_compile,
+    anima_compile_backend,
+    anima_compile_mode,
+    anima_compile_dynamic,
+    anima_compile_fullgraph,
+    anima_compile_cache_size_limit,
+    anima_checkbox,
+    # Lumina Image 2.0 parameters
+    lumina_cache_text_encoder_outputs,
+    lumina_cache_text_encoder_outputs_to_disk,
+    lumina_gemma2,
+    lumina_ae,
+    lumina_discrete_flow_shift,
+    lumina_model_prediction_type,
+    lumina_timestep_sampling,
+    lumina_sigmoid_scale,
+    lumina_gemma2_max_token_length,
+    lumina_system_prompt,
+    lumina_use_flash_attn,
+    lumina_use_sage_attn,
+    lumina_checkbox,
     ##
     training_preset,
 ):
@@ -667,6 +818,8 @@ def open_configuration(
         "LoCon",
         "Kohya DyLoRA",
         "Kohya LoCon",
+        "Kohya LoHa",
+        "Kohya LoKr",
         "LoRA-FA",
         "LyCORIS/Diag-OFT",
         "LyCORIS/DyLoRA",
@@ -684,9 +837,9 @@ def open_configuration(
 
 def get_effective_lr_messages(
     main_lr_val: float,
-    text_encoder_lr_val: float, # Value from the 'Text Encoder learning rate' GUI field
-    unet_lr_val: float,       # Value from the 'Unet learning rate' GUI field
-    t5xxl_lr_val: float       # Value from the 'T5XXL learning rate' GUI field
+    text_encoder_lr_val: float,  # Value from the 'Text Encoder learning rate' GUI field
+    unet_lr_val: float,  # Value from the 'Unet learning rate' GUI field
+    t5xxl_lr_val: float,  # Value from the 'T5XXL learning rate' GUI field
 ) -> list[str]:
     messages = []
     # Format LRs to scientific notation with 2 decimal places for readability
@@ -705,27 +858,31 @@ def get_effective_lr_messages(
     if text_encoder_lr_val != 0.0:
         effective_clip_lr_str = f_te_lr
         clip_lr_source_msg = "(Specific Value)"
-    messages.append(f"  - Text Encoder (Primary/CLIP) Effective LR: {effective_clip_lr_str} {clip_lr_source_msg}")
+    messages.append(
+        f"  - Text Encoder (Primary/CLIP) Effective LR: {effective_clip_lr_str} {clip_lr_source_msg}"
+    )
 
     # --- Text Encoder (T5XXL, if applicable) LR ---
     # Logic based on how text_encoder_lr_list is formed in train_model for sd-scripts:
     # 1. If t5xxl_lr_val is non-zero, it's used for T5.
     # 2. Else, if text_encoder_lr_val (primary TE LR) is non-zero, it's used for T5.
     # 3. Else (both primary TE LR and specific T5XXL LR are zero), T5 uses main_lr_val.
-    effective_t5_lr_str = f_main_lr # Default fallback
+    effective_t5_lr_str = f_main_lr  # Default fallback
     t5_lr_source_msg = "(Fallback to Main LR)"
 
     if t5xxl_lr_val != 0.0:
         effective_t5_lr_str = f_t5_lr
         t5_lr_source_msg = "(Specific T5XXL Value)"
-    elif text_encoder_lr_val != 0.0: # No specific T5 LR, but main TE LR is set
-        effective_t5_lr_str = f_te_lr # T5 inherits from the primary TE LR setting
+    elif text_encoder_lr_val != 0.0:  # No specific T5 LR, but main TE LR is set
+        effective_t5_lr_str = f_te_lr  # T5 inherits from the primary TE LR setting
         t5_lr_source_msg = "(Inherited from Primary TE LR)"
     # If both t5xxl_lr_val and text_encoder_lr_val are 0.0, effective_t5_lr_str remains f_main_lr.
 
     # The message for T5XXL LR is always added for completeness, indicating its potential value.
     # Users should understand it's relevant only if their model architecture uses a T5XXL text encoder.
-    messages.append(f"  - Text Encoder (T5XXL, if applicable) Effective LR: {effective_t5_lr_str} {t5_lr_source_msg}")
+    messages.append(
+        f"  - Text Encoder (T5XXL, if applicable) Effective LR: {effective_t5_lr_str} {t5_lr_source_msg}"
+    )
 
     # --- U-Net LR ---
     # If unet_lr_val (from GUI) is non-zero, it's used. Otherwise, main_lr_val is the fallback.
@@ -734,10 +891,249 @@ def get_effective_lr_messages(
     if unet_lr_val != 0.0:
         effective_unet_lr_str = f_unet_lr
         unet_lr_source_msg = "(Specific Value)"
-    messages.append(f"  - U-Net Effective LR: {effective_unet_lr_str} {unet_lr_source_msg}")
+    messages.append(
+        f"  - U-Net Effective LR: {effective_unet_lr_str} {unet_lr_source_msg}"
+    )
 
-    messages.append("Note: These LRs reflect the GUI's direct settings. Advanced options in sd-scripts (e.g., block LRs, LoRA+) can further modify rates for specific layers.")
+    messages.append(
+        "Note: These LRs reflect the GUI's direct settings. Advanced options in sd-scripts (e.g., block LRs, LoRA+) can further modify rates for specific layers."
+    )
     return messages
+
+
+# Stock LoRA defaults (v24-style): train both UNet and text encoder unless the
+# user deliberately zeros one side. See GH #3388 / #3430 — a TE LR default of 0
+# silently forced UNet-only training and produced safetensors with no TE keys.
+DEFAULT_TEXT_ENCODER_LR = 0.0001
+DEFAULT_UNET_LR = 0.0001
+
+TEXT_ENCODER_LR_INFO = (
+    "Optional. 0 = do not train text encoder (UNet-only; no TE keys in the "
+    "saved LoRA). Non-zero trains CLIP-L/T5XXL LoRA modules at this rate."
+)
+
+
+def resolve_network_train_flags(
+    text_encoder_lr: float,
+    unet_lr: float,
+    force_unet_only: bool = False,
+) -> tuple[bool, bool]:
+    """Map TE/UNet learning rates to sd-scripts train-mode flags.
+
+    Returns (network_train_unet_only, network_train_text_encoder_only).
+    When both flags are False, both UNet and text-encoder LoRA modules train.
+    """
+    if force_unet_only:
+        return True, False
+    network_train_text_encoder_only = text_encoder_lr != 0 and unet_lr == 0
+    network_train_unet_only = text_encoder_lr == 0 and unet_lr != 0
+    return network_train_unet_only, network_train_text_encoder_only
+
+
+def format_network_train_mode_message(
+    network_train_unet_only: bool,
+    network_train_text_encoder_only: bool,
+) -> str:
+    """User-visible train-mode summary for logs (and similar surfaces)."""
+    if network_train_unet_only:
+        return (
+            "Network train mode: UNet-only (text encoder not trained; "
+            "saved LoRA will have no TE keys)."
+        )
+    if network_train_text_encoder_only:
+        return "Network train mode: text-encoder-only (UNet not trained)."
+    return "Network train mode: UNet and text encoder (both LoRA modules trained)."
+
+
+def append_loraplus_network_args(
+    network_args: str,
+    loraplus_lr_ratio: float | None,
+    loraplus_unet_lr_ratio: float | None,
+    loraplus_text_encoder_lr_ratio: float | None,
+) -> str:
+    # sd-scripts only reads loraplus_* via --network_args (networks/lora.py's
+    # create_network kwargs), not as top-level config keys, so they must be
+    # appended here rather than written as their own config_toml_data entries.
+    if loraplus_lr_ratio:
+        network_args += f" loraplus_lr_ratio={loraplus_lr_ratio}"
+    if loraplus_unet_lr_ratio:
+        network_args += f" loraplus_unet_lr_ratio={loraplus_unet_lr_ratio}"
+    if loraplus_text_encoder_lr_ratio:
+        network_args += (
+            f" loraplus_text_encoder_lr_ratio={loraplus_text_encoder_lr_ratio}"
+        )
+    return network_args
+
+
+# Native sd-scripts LoHa/LoKr (networks.loha / networks.lokr) — distinct from
+# LyCORIS/LoHa and LyCORIS/LoKr which use the third-party lycoris.kohya module.
+# Architecture (SDXL / Anima) is auto-detected by the backend; see
+# sd-scripts/docs/loha_lokr.md and GH issue #3528.
+KOHYA_LOHA_LOKR_TYPES = frozenset({"Kohya LoHa", "Kohya LoKr"})
+
+# GH #3389: native kohya LoRA modules that implement neuron/rank/module dropout
+# and max-norm regularization (apply_max_norm_regularization). Flux1 OFT is
+# intentionally excluded — networks.oft_flux has none of these hooks.
+MODERN_NATIVE_LORA_REGULARIZER_TYPES = frozenset(
+    {
+        "Flux1",
+        "Anima",
+        "Lumina",
+        "HunyuanImage-2.1",
+    }
+)
+
+# Visibility allow-lists for the four Basic-accordion regularizer sliders.
+# Legacy types kept as before; modern native types added for #3389.
+LORA_TYPES_SCALE_WEIGHT_NORMS = (
+    frozenset(
+        {
+            "LoCon",
+            "Kohya DyLoRA",
+            "Kohya LoCon",
+            "LoRA-FA",
+            "LyCORIS/DyLoRA",
+            "LyCORIS/GLoRA",
+            "LyCORIS/LoHa",
+            "LyCORIS/LoCon",
+            "LyCORIS/LoKr",
+            "Standard",
+        }
+    )
+    | MODERN_NATIVE_LORA_REGULARIZER_TYPES
+)
+
+LORA_TYPES_NETWORK_DROPOUT = (
+    frozenset(
+        {
+            "LoCon",
+            "Kohya DyLoRA",
+            "Kohya LoCon",
+            "LoRA-FA",
+            "LyCORIS/BOFT",
+            "LyCORIS/Diag-OFT",
+            "LyCORIS/DyLoRA",
+            "LyCORIS/GLoRA",
+            "LyCORIS/LoCon",
+            "LyCORIS/LoHa",
+            "LyCORIS/LoKr",
+            "LyCORIS/Native Fine-Tuning",
+            "Standard",
+        }
+    )
+    | MODERN_NATIVE_LORA_REGULARIZER_TYPES
+)
+
+LORA_TYPES_RANK_DROPOUT = (
+    frozenset(
+        {
+            "LoCon",
+            "Kohya DyLoRA",
+            "Kohya LoHa",
+            "Kohya LoKr",
+            "LyCORIS/BOFT",
+            "LyCORIS/Diag-OFT",
+            "LyCORIS/GLoRA",
+            "LyCORIS/LoCon",
+            "LyCORIS/LoHa",
+            "LyCORIS/LoKr",
+            "Kohya LoCon",
+            "LoRA-FA",
+            "LyCORIS/Native Fine-Tuning",
+            "Standard",
+        }
+    )
+    | MODERN_NATIVE_LORA_REGULARIZER_TYPES
+)
+
+LORA_TYPES_MODULE_DROPOUT = (
+    frozenset(
+        {
+            "LoCon",
+            "LyCORIS/BOFT",
+            "LyCORIS/Diag-OFT",
+            "Kohya DyLoRA",
+            "Kohya LoHa",
+            "Kohya LoKr",
+            "LyCORIS/GLoRA",
+            "LyCORIS/LoCon",
+            "LyCORIS/LoHa",
+            "LyCORIS/LoKr",
+            "Kohya LoCon",
+            "LyCORIS/Native Fine-Tuning",
+            "LoRA-FA",
+            "Standard",
+        }
+    )
+    | MODERN_NATIVE_LORA_REGULARIZER_TYPES
+)
+
+
+def regularizer_controls_visible(lora_type: str) -> dict[str, bool]:
+    """Return Basic-accordion regularizer slider visibility for a LoRA type.
+
+    Used by the LoRA-type change handler and unit-tested for #3389.
+    """
+    return {
+        "scale_weight_norms": lora_type in LORA_TYPES_SCALE_WEIGHT_NORMS,
+        "network_dropout": lora_type in LORA_TYPES_NETWORK_DROPOUT,
+        "rank_dropout": lora_type in LORA_TYPES_RANK_DROPOUT,
+        "module_dropout": lora_type in LORA_TYPES_MODULE_DROPOUT,
+    }
+
+
+def append_rank_module_dropout_network_args(
+    network_args: str,
+    rank_dropout: float | int | None = 0,
+    module_dropout: float | int | None = 0,
+) -> str:
+    """Append rank_dropout / module_dropout network kwargs when non-zero.
+
+    Matches the truthy/nonzero convention used by Standard / Kohya LoCon so
+    default-zero configs do not emit overrides. Used by Flux1, Anima, Lumina,
+    and HunyuanImage-2.1 (#3389).
+    """
+    if rank_dropout is not None and float(rank_dropout) > 0:
+        network_args += f" rank_dropout={rank_dropout}"
+    if module_dropout is not None and float(module_dropout) > 0:
+        network_args += f" module_dropout={module_dropout}"
+    return network_args
+
+
+def build_native_loha_lokr_network_args(
+    *,
+    is_lokr: bool,
+    conv_dim: float | int | None = 0,
+    conv_alpha: float | int | None = 1,
+    use_tucker: bool = False,
+    factor: float | int | None = -1,
+    rank_dropout: float | int | None = 0,
+    module_dropout: float | int | None = 0,
+) -> str:
+    """Build optional --network_args for networks.loha / networks.lokr.
+
+    Only non-default optional values are emitted so the backend can apply its
+    architecture auto-detection defaults (targets, exclude_patterns).
+    conv_dim=0 means "do not train Conv2d 3x3+ layers".
+    """
+    parts: list[str] = []
+    if conv_dim is not None and float(conv_dim) > 0:
+        parts.append(f"conv_dim={int(conv_dim)}")
+        if conv_alpha is not None:
+            # Preserve int form when whole number for cleaner CLI args.
+            alpha_val = (
+                int(conv_alpha) if float(conv_alpha) == int(conv_alpha) else conv_alpha
+            )
+            parts.append(f"conv_alpha={alpha_val}")
+    if use_tucker:
+        parts.append("use_tucker=True")
+    if is_lokr and factor is not None and int(factor) != -1:
+        parts.append(f"factor={int(factor)}")
+    if rank_dropout is not None and float(rank_dropout) > 0:
+        parts.append(f"rank_dropout={rank_dropout}")
+    if module_dropout is not None and float(module_dropout) > 0:
+        parts.append(f"module_dropout={module_dropout}")
+    return (" " + " ".join(parts)) if parts else ""
 
 
 def train_model(
@@ -772,6 +1168,7 @@ def train_model(
     seed,
     cache_latents,
     cache_latents_to_disk,
+    train_inpainting,
     caption_extension,
     enable_bucket,
     stop_text_encoder_training,
@@ -930,6 +1327,7 @@ def train_model(
     # Flux1
     flux1_cache_text_encoder_outputs,
     flux1_cache_text_encoder_outputs_to_disk,
+    model_type,
     ae,
     clip_l,
     t5xxl,
@@ -949,6 +1347,8 @@ def train_model(
     blocks_to_swap,
     single_blocks_to_swap,
     double_blocks_to_swap,
+    show_timesteps,
+    show_timesteps_resolution,
     img_attn_dim,
     img_mlp_dim,
     img_mod_dim,
@@ -983,6 +1383,63 @@ def train_model(
     sd3_text_encoder_batch_size,
     weighting_scheme,
     sd3_checkbox,
+    # HunyuanImage-2.1 parameters
+    hunyuan_image_cache_text_encoder_outputs,
+    hunyuan_image_cache_text_encoder_outputs_to_disk,
+    hunyuan_text_encoder,
+    hunyuan_byt5,
+    hunyuan_vae,
+    hunyuan_discrete_flow_shift,
+    hunyuan_model_prediction_type,
+    hunyuan_timestep_sampling,
+    hunyuan_sigmoid_scale,
+    hunyuan_attn_mode,
+    hunyuan_split_attn,
+    hunyuan_fp8_scaled,
+    hunyuan_fp8_vl,
+    hunyuan_text_encoder_cpu,
+    hunyuan_vae_chunk_size,
+    hunyuan_image_checkbox,
+    # Anima parameters
+    anima_cache_text_encoder_outputs,
+    anima_cache_text_encoder_outputs_to_disk,
+    anima_qwen3,
+    anima_vae,
+    anima_llm_adapter_path,
+    anima_t5_tokenizer_path,
+    anima_discrete_flow_shift,
+    anima_timestep_sampling,
+    anima_sigmoid_scale,
+    anima_qwen3_max_token_length,
+    anima_t5_max_token_length,
+    anima_attn_mode,
+    anima_split_attn,
+    anima_vae_chunk_size,
+    anima_vae_disable_cache,
+    anima_unsloth_offload_checkpointing,
+    anima_qwen_image_vae_2d,
+    anima_compile,
+    anima_torch_compile,
+    anima_compile_backend,
+    anima_compile_mode,
+    anima_compile_dynamic,
+    anima_compile_fullgraph,
+    anima_compile_cache_size_limit,
+    anima_checkbox,
+    # Lumina Image 2.0 parameters
+    lumina_cache_text_encoder_outputs,
+    lumina_cache_text_encoder_outputs_to_disk,
+    lumina_gemma2,
+    lumina_ae,
+    lumina_discrete_flow_shift,
+    lumina_model_prediction_type,
+    lumina_timestep_sampling,
+    lumina_sigmoid_scale,
+    lumina_gemma2_max_token_length,
+    lumina_system_prompt,
+    lumina_use_flash_attn,
+    lumina_use_sage_attn,
+    lumina_checkbox,
 ):
     # Get list of function parameters and values
     parameters = list(locals().items())
@@ -1000,16 +1457,35 @@ def train_model(
 
     log.info(f"Start training LoRA {LoRA_type} ...")
 
-    log.info(f"Validating lr scheduler arguments...")
+    log.info("Validating lr scheduler arguments...")
     if not validate_args_setting(lr_scheduler_args):
         return TRAIN_BUTTON_VISIBLE
 
-    log.info(f"Validating optimizer arguments...")
+    log.info("Validating optimizer arguments...")
     if not validate_args_setting(optimizer_args):
         return TRAIN_BUTTON_VISIBLE
 
+    attn_modes = (
+        anima_attn_mode if anima_checkbox else None,
+        hunyuan_attn_mode if hunyuan_image_checkbox else None,
+    )
+    if not all(
+        validate_training_attn_mode(effective_attn_mode(mode, additional_parameters))
+        for mode in attn_modes
+    ):
+        return TRAIN_BUTTON_VISIBLE
+
+    if not validate_extra_args(
+        {
+            "Additional parameters": additional_parameters,
+            "Extra accelerate launch arguments": extra_accelerate_launch_args,
+        },
+        headless,
+    ):
+        return TRAIN_BUTTON_VISIBLE
+
     if flux1_checkbox:
-        log.info(f"Validating lora type is Flux1 if flux1 checkbox is checked...")
+        log.info("Validating lora type is Flux1 if flux1 checkbox is checked...")
         if (
             (LoRA_type != "Flux1")
             and (LoRA_type != "Flux1 OFT")
@@ -1019,6 +1495,60 @@ def train_model(
                 "LoRA type must be set to 'Flux1', 'Flux1 OFT' or 'LyCORIS' if Flux1 checkbox is checked."
             )
             return TRAIN_BUTTON_VISIBLE
+
+    # `network_module` is derived from `LoRA_type` while the training script is selected
+    # from `anima_checkbox`; keep the two in sync so the GUI can't emit a mismatched
+    # command (wrong script paired with the wrong/missing Anima-only args).
+    # Native Kohya LoHa/LoKr also run on Anima (auto-detect architecture).
+    anima_compatible_types = {"Anima"} | KOHYA_LOHA_LOKR_TYPES
+    if anima_checkbox and LoRA_type not in anima_compatible_types:
+        log.error(
+            "LoRA type must be set to 'Anima', 'Kohya LoHa', or 'Kohya LoKr' "
+            "if the Anima model checkbox is checked."
+        )
+        return TRAIN_BUTTON_VISIBLE
+
+    if LoRA_type == "Anima" and not anima_checkbox:
+        log.error(
+            "The Anima model checkbox must be checked when LoRA type is set to 'Anima'."
+        )
+        return TRAIN_BUTTON_VISIBLE
+
+    if lumina_checkbox and LoRA_type != "Lumina":
+        log.error(
+            "LoRA type must be set to 'Lumina' if the Lumina model checkbox is checked."
+        )
+        return TRAIN_BUTTON_VISIBLE
+
+    if LoRA_type == "Lumina" and not lumina_checkbox:
+        log.error(
+            "The Lumina model checkbox must be checked when LoRA type is set to 'Lumina'."
+        )
+        return TRAIN_BUTTON_VISIBLE
+
+    # Native LoHa/LoKr only support SDXL and Anima (see sd-scripts/docs/loha_lokr.md).
+    if LoRA_type in KOHYA_LOHA_LOKR_TYPES:
+        if not (sdxl or anima_checkbox):
+            log.error(
+                f"{LoRA_type} requires SDXL or Anima. Enable the SDXL or Anima "
+                "model checkbox (native networks.loha / networks.lokr only "
+                "auto-detect those architectures)."
+            )
+            return TRAIN_BUTTON_VISIBLE
+        if flux1_checkbox or sd3_checkbox or hunyuan_image_checkbox or lumina_checkbox:
+            log.error(
+                f"{LoRA_type} is not supported with Flux1, SD3, HunyuanImage-2.1, or Lumina."
+            )
+            return TRAIN_BUTTON_VISIBLE
+
+    # Backend mirrors this as a startup assertion (see anima_train_network.py);
+    # the GUI checkboxes already clear one another on change, but validate again
+    # here in case a saved/edited config re-enables both.
+    if anima_checkbox and anima_compile and anima_torch_compile:
+        log.error(
+            "Per-block Torch Compile and Legacy Torch Compile cannot both be enabled at the same time."
+        )
+        return TRAIN_BUTTON_VISIBLE
 
     #
     # Validate paths
@@ -1042,9 +1572,7 @@ def train_model(
     if not validate_file_path(network_weights):
         return TRAIN_BUTTON_VISIBLE
 
-    if not validate_folder_path(
-        output_dir, can_be_written_to=True, create_if_not_exists=True
-    ):
+    if not require_writable_directory(output_dir, headless=headless):
         return TRAIN_BUTTON_VISIBLE
 
     if not validate_model_path(pretrained_model_name_or_path):
@@ -1061,6 +1589,18 @@ def train_model(
 
     if not validate_model_path(vae):
         return TRAIN_BUTTON_VISIBLE
+
+    # DreamBooth-style layout: train_data_dir must be parent of N_name folders.
+    # Skip when a dataset TOML defines the layout instead (GH #3374).
+    if not dataset_config:
+        if not verify_image_folder_pattern(
+            train_data_dir, headless=headless, label="Image folder"
+        ):
+            return TRAIN_BUTTON_VISIBLE
+        if not verify_image_folder_pattern(
+            reg_data_dir, headless=headless, label="Regularisation folder"
+        ):
+            return TRAIN_BUTTON_VISIBLE
 
     #
     # End of path validation
@@ -1082,10 +1622,6 @@ def train_model(
             headless=headless,
         )
         return TRAIN_BUTTON_VISIBLE
-
-    if output_dir != "":
-        if not os.path.exists(output_dir):
-            os.makedirs(output_dir)
 
     if stop_text_encoder_training > 0:
         output_message(
@@ -1118,18 +1654,33 @@ def train_model(
                     float(max_train_steps) / 100 * int(stop_text_encoder_training)
                 )
 
-            if lr_warmup != 0:
-                lr_warmup_steps = round(
-                    float(int(lr_warmup) * int(max_train_steps) / 100)
+            # Convert percent warmup to absolute steps when max_train_steps is
+            # known (historical LoRA dataset_config behavior). Coerce types so
+            # str/None do not TypeError (GH #3455). Absolute override is left
+            # for resolve_lr_warmup_steps so precedence stays consistent.
+            try:
+                _warmup_pct = float(lr_warmup) if lr_warmup not in ("", None) else 0.0
+            except (TypeError, ValueError):
+                _warmup_pct = 0.0
+            try:
+                _steps_override = (
+                    float(lr_warmup_steps) if lr_warmup_steps not in ("", None) else 0.0
                 )
-            else:
-                lr_warmup_steps = 0
+            except (TypeError, ValueError):
+                _steps_override = 0.0
+
+            if _steps_override > 0:
+                pass  # resolve_lr_warmup_steps applies override + dual-set warn
+            elif _warmup_pct != 0:
+                lr_warmup_steps = round(_warmup_pct * int(max_train_steps) / 100)
+                # Percent already consumed as absolute steps; avoid false warn
+                lr_warmup = 0
         else:
             stop_text_encoder_training = 0
             lr_warmup_steps = 0
 
         if max_train_steps == 0:
-            max_train_steps_info = f"Max train steps: 0. sd-scripts will therefore default to 1600. Please specify a different value if required."
+            max_train_steps_info = "Max train steps: 0. sd-scripts will therefore default to 1600. Please specify a different value if required."
         else:
             max_train_steps_info = f"Max train steps: {max_train_steps}"
 
@@ -1138,97 +1689,13 @@ def train_model(
             log.error("Train data dir is empty")
             return TRAIN_BUTTON_VISIBLE
 
-        # Get a list of all subfolders in train_data_dir
-        subfolders = [
-            f
-            for f in os.listdir(train_data_dir)
-            if os.path.isdir(os.path.join(train_data_dir, f))
-        ]
+        max_train_epochs = resolve_max_train_epochs(
+            max_train_steps, max_train_epochs, epoch
+        )
+        max_train_steps_info = describe_max_train(max_train_steps, max_train_epochs)
 
-        total_steps = 0
-
-        # Loop through each subfolder and extract the number of repeats
-        for folder in subfolders:
-            try:
-                # Extract the number of repeats from the folder name
-                repeats = int(folder.split("_")[0])
-                log.info(f"Folder {folder}: {repeats} repeats found")
-
-                # Count the number of images in the folder
-                num_images = len(
-                    [
-                        f
-                        for f, lower_f in (
-                            (file, file.lower())
-                            for file in os.listdir(os.path.join(train_data_dir, folder))
-                        )
-                        if lower_f.endswith((".jpg", ".jpeg", ".png", ".webp"))
-                    ]
-                )
-
-                log.info(f"Folder {folder}: {num_images} images found")
-
-                # Calculate the total number of steps for this folder
-                steps = repeats * num_images
-
-                # log.info the result
-                log.info(f"Folder {folder}: {num_images} * {repeats} = {steps} steps")
-
-                total_steps += steps
-
-            except ValueError:
-                # Handle the case where the folder name does not contain an underscore
-                log.info(
-                    f"Error: '{folder}' does not contain an underscore, skipping..."
-                )
-
-        if reg_data_dir == "":
-            reg_factor = 1
-        else:
-            log.warning(
-                "Regularization images are used... Will double the number of steps required..."
-            )
-            reg_factor = 2
-
-        log.info(f"Regularization factor: {reg_factor}")
-
-        if max_train_steps == 0:
-            # calculate max_train_steps
-            max_train_steps = int(
-                math.ceil(
-                    float(total_steps)
-                    / int(train_batch_size)
-                    / int(gradient_accumulation_steps)
-                    * int(epoch)
-                    * int(reg_factor)
-                )
-            )
-            max_train_steps_info = f"max_train_steps ({total_steps} / {train_batch_size} / {gradient_accumulation_steps} * {epoch} * {reg_factor}) = {max_train_steps}"
-        else:
-            if max_train_steps == 0:
-                max_train_steps_info = f"Max train steps: 0. sd-scripts will therefore default to 1600. Please specify a different value if required."
-            else:
-                max_train_steps_info = f"Max train steps: {max_train_steps}"
-
-        # calculate stop encoder training
-        if stop_text_encoder_training == 0:
-            stop_text_encoder_training = 0
-        else:
-            stop_text_encoder_training = math.ceil(
-                float(max_train_steps) / 100 * int(stop_text_encoder_training)
-            )
-
-    # Calculate lr_warmup_steps
-    if lr_warmup_steps > 0:
-        lr_warmup_steps = int(lr_warmup_steps)
-        if lr_warmup > 0:
-            log.warning(
-                "Both lr_warmup and lr_warmup_steps are set. lr_warmup_steps will be used."
-            )
-    elif lr_warmup != 0:
-        lr_warmup_steps = lr_warmup / 100
-    else:
-        lr_warmup_steps = 0
+    # Calculate lr_warmup_steps (coerce str/None from Gradio/config — GH #3455)
+    lr_warmup_steps = resolve_lr_warmup_steps(lr_warmup, lr_warmup_steps)
 
     log.info(f"Train batch size: {train_batch_size}")
     log.info(f"Gradient accumulation steps: {gradient_accumulation_steps}")
@@ -1261,8 +1728,39 @@ def train_model(
         run_cmd.append(rf"{scriptdir}/sd-scripts/flux_train_network.py")
     elif sd3_checkbox:
         run_cmd.append(rf"{scriptdir}/sd-scripts/sd3_train_network.py")
+    elif hunyuan_image_checkbox:
+        run_cmd.append(rf"{scriptdir}/sd-scripts/hunyuan_image_train_network.py")
+    elif anima_checkbox:
+        run_cmd.append(rf"{scriptdir}/sd-scripts/anima_train_network.py")
+    elif lumina_checkbox:
+        run_cmd.append(rf"{scriptdir}/sd-scripts/lumina_train_network.py")
     else:
         run_cmd.append(rf"{scriptdir}/sd-scripts/train_network.py")
+
+    # --train_inpainting is only supported by train_network.py/sdxl_train_network.py
+    train_inpainting = train_inpainting and not (
+        flux1_checkbox
+        or sd3_checkbox
+        or hunyuan_image_checkbox
+        or anima_checkbox
+        or lumina_checkbox
+    )
+    if train_inpainting:
+        # Masks are generated randomly per training step from the source
+        # image, so latent caching cannot be used at the same time.
+        cache_latents = False
+        cache_latents_to_disk = False
+    # `parameters` was snapshotted from locals() before the overrides above;
+    # keep the saved JSON training config in sync with the corrected values.
+    parameters = [
+        (name, value)
+        for name, value in parameters
+        if name not in ("train_inpainting", "cache_latents", "cache_latents_to_disk")
+    ] + [
+        ("train_inpainting", train_inpainting),
+        ("cache_latents", cache_latents),
+        ("cache_latents_to_disk", cache_latents_to_disk),
+    ]
 
     network_args = ""
 
@@ -1344,6 +1842,10 @@ def train_model(
             if value:
                 network_args += f" {key}={value}"
 
+        network_args = append_rank_module_dropout_network_args(
+            network_args, rank_dropout, module_dropout
+        )
+
     if LoRA_type == "Flux1 OFT":
         # Add a list of supported network arguments for Flux1 OFT below when supported
         kohya_lora_var_list = [
@@ -1370,6 +1872,50 @@ def train_model(
         for key, value in kohya_lora_vars.items():
             if value:
                 network_args += f" {key}={value}"
+
+    if LoRA_type == "HunyuanImage-2.1":
+        network_module = "networks.lora_hunyuan_image"
+        network_args = append_rank_module_dropout_network_args(
+            network_args, rank_dropout, module_dropout
+        )
+
+    if LoRA_type == "Anima":
+        network_module = "networks.lora_anima"
+        network_args = append_rank_module_dropout_network_args(
+            network_args, rank_dropout, module_dropout
+        )
+
+    if LoRA_type == "Lumina":
+        network_module = "networks.lora_lumina"
+        network_args = append_rank_module_dropout_network_args(
+            network_args, rank_dropout, module_dropout
+        )
+
+    # Native sd-scripts LoHa/LoKr (not lycoris.kohya). Targets/excludes are
+    # auto-detected from the loaded model; optional conv/factor args only.
+    if LoRA_type == "Kohya LoHa":
+        network_module = "networks.loha"
+        network_args = build_native_loha_lokr_network_args(
+            is_lokr=False,
+            conv_dim=conv_dim,
+            conv_alpha=conv_alpha,
+            use_tucker=use_tucker,
+            factor=factor,
+            rank_dropout=rank_dropout,
+            module_dropout=module_dropout,
+        )
+
+    if LoRA_type == "Kohya LoKr":
+        network_module = "networks.lokr"
+        network_args = build_native_loha_lokr_network_args(
+            is_lokr=True,
+            conv_dim=conv_dim,
+            conv_alpha=conv_alpha,
+            use_tucker=use_tucker,
+            factor=factor,
+            rank_dropout=rank_dropout,
+            module_dropout=module_dropout,
+        )
 
     if LoRA_type in ["Kohya LoCon", "Standard"]:
         kohya_lora_var_list = [
@@ -1458,6 +2004,13 @@ def train_model(
             if value:
                 network_args += f" {key}={value}"
 
+    network_args = append_loraplus_network_args(
+        network_args,
+        loraplus_lr_ratio,
+        loraplus_unet_lr_ratio,
+        loraplus_text_encoder_lr_ratio,
+    )
+
     # Set the text_encoder_lr to multiple values if both text_encoder_lr and t5xxl_lr are set
     if text_encoder_lr == 0 and t5xxl_lr > 0:
         log.error(
@@ -1484,30 +2037,43 @@ def train_model(
 
     # Log effective learning rate messages
     lr_messages = get_effective_lr_messages(
-        learning_rate_float,
-        text_encoder_lr_float,
-        unet_lr_float,
-        t5xxl_lr_float
+        learning_rate_float, text_encoder_lr_float, unet_lr_float, t5xxl_lr_float
     )
     for message in lr_messages:
         log.info(message)
 
     # Determine the training configuration based on learning rate values
     # Sets flags for training specific components based on the provided learning rates.
-    if learning_rate_float == 0.0 and text_encoder_lr_float == 0.0 and unet_lr_float == 0.0:
+    if (
+        learning_rate_float == 0.0
+        and text_encoder_lr_float == 0.0
+        and unet_lr_float == 0.0
+    ):
         output_message(msg="Please input learning rate values.", headless=headless)
         return TRAIN_BUTTON_VISIBLE
-    # Flag to train text encoder only if its learning rate is non-zero and unet's is zero.
-    network_train_text_encoder_only = text_encoder_lr_float != 0 and unet_lr_float == 0
-    # Flag to train unet only if its learning rate is non-zero and text encoder's is zero.
-    network_train_unet_only = text_encoder_lr_float == 0 and unet_lr_float != 0
+    # HunyuanImage forces UNet-only; otherwise TE/UNet LRs select the mode.
+    network_train_unet_only, network_train_text_encoder_only = (
+        resolve_network_train_flags(
+            text_encoder_lr_float,
+            unet_lr_float,
+            force_unet_only=bool(hunyuan_image_checkbox),
+        )
+    )
+    log.info(
+        format_network_train_mode_message(
+            network_train_unet_only, network_train_text_encoder_only
+        )
+    )
+
+    # Chroma (flux_train_network --model_type=chroma) does not use CLIP-L.
+    is_chroma = bool(flux1_checkbox) and str(model_type or "").lower() == "chroma"
 
     clip_l_value = None
     if sd3_checkbox:
         # print("Setting clip_l_value to sd3_clip_l")
         # print("sd3_clip_l: ", sd3_clip_l)
         clip_l_value = sd3_clip_l
-    elif flux1_checkbox:
+    elif flux1_checkbox and not is_chroma:
         clip_l_value = clip_l
 
     t5xxl_value = None
@@ -1520,6 +2086,10 @@ def train_model(
     if sd3_checkbox:
         disable_mmap_load_safetensors_value = sd3_disable_mmap_load_safetensors
 
+    vae_value = (
+        anima_vae if anima_checkbox else hunyuan_vae if hunyuan_image_checkbox else vae
+    )
+
     config_toml_data = {
         "adaptive_noise_scale": (
             adaptive_noise_scale
@@ -1528,7 +2098,7 @@ def train_model(
         ),
         "async_upload": async_upload,
         "bucket_no_upscale": bucket_no_upscale,
-        "bucket_reso_steps": bucket_reso_steps,
+        "bucket_reso_steps": int(bucket_reso_steps),
         "cache_latents": cache_latents,
         "cache_latents_to_disk": cache_latents_to_disk,
         "cache_text_encoder_outputs": (
@@ -1536,6 +2106,9 @@ def train_model(
             if (sdxl and sdxl_cache_text_encoder_outputs)
             or (flux1_checkbox and flux1_cache_text_encoder_outputs)
             or (sd3_checkbox and sd3_cache_text_encoder_outputs)
+            or (hunyuan_image_checkbox and hunyuan_image_cache_text_encoder_outputs)
+            or (anima_checkbox and anima_cache_text_encoder_outputs)
+            or (lumina_checkbox and lumina_cache_text_encoder_outputs)
             else None
         ),
         "cache_text_encoder_outputs_to_disk": (
@@ -1544,21 +2117,33 @@ def train_model(
             and flux1_cache_text_encoder_outputs_to_disk
             or sd3_checkbox
             and sd3_cache_text_encoder_outputs_to_disk
+            or hunyuan_image_checkbox
+            and hunyuan_image_cache_text_encoder_outputs_to_disk
+            or anima_checkbox
+            and anima_cache_text_encoder_outputs_to_disk
+            or lumina_checkbox
+            and lumina_cache_text_encoder_outputs_to_disk
             else None
         ),
         "caption_dropout_every_n_epochs": int(caption_dropout_every_n_epochs),
         "caption_dropout_rate": caption_dropout_rate,
         "caption_extension": caption_extension,
         "clip_l": clip_l_value,
-        "clip_skip": clip_skip if clip_skip != 0 else None,
+        "clip_skip": (
+            clip_skip
+            if clip_skip != 0
+            and not hunyuan_image_checkbox
+            and not anima_checkbox
+            and not lumina_checkbox
+            else None
+        ),
         "color_aug": color_aug,
         "dataset_config": dataset_config,
         "debiased_estimation_loss": debiased_estimation_loss,
-        "dynamo_backend": dynamo_backend,
+        "dynamo_backend": dynamo_backend if dynamo_backend != "no" else None,
         "dim_from_weights": dim_from_weights,
         "disable_mmap_load_safetensors": disable_mmap_load_safetensors_value,
         "enable_bucket": enable_bucket,
-        "epoch": int(epoch),
         "flip_aug": flip_aug,
         "fp8_base": fp8_base,
         "fp8_base_unet": fp8_base_unet if flux1_checkbox else None,
@@ -1584,13 +2169,9 @@ def train_model(
         "log_config": log_config,
         "log_tracker_name": log_tracker_name,
         "log_tracker_config": log_tracker_config,
-        "loraplus_lr_ratio": loraplus_lr_ratio if loraplus_lr_ratio != 0 else None,
-        "loraplus_text_encoder_lr_ratio": (
-            loraplus_text_encoder_lr_ratio if loraplus_text_encoder_lr_ratio != 0 else None
-        ),
-        "loraplus_unet_lr_ratio": loraplus_unet_lr_ratio if loraplus_unet_lr_ratio != 0 else None,
         "loss_type": loss_type,
-        "lowvram": lowvram,
+        # lowvram was removed from sd-scripts; only --highvram remains, so it
+        # must not be forwarded here.
         "lr_scheduler": lr_scheduler,
         "lr_scheduler_args": str(lr_scheduler_args).replace('"', "").split(),
         "lr_scheduler_num_cycles": (
@@ -1605,7 +2186,14 @@ def train_model(
         "max_bucket_reso": max_bucket_reso,
         "max_grad_norm": max_grad_norm,
         "max_timestep": max_timestep if max_timestep != 0 else None,
-        "max_token_length": int(max_token_length) if not flux1_checkbox else None,
+        "max_token_length": (
+            max_token_length_arg(max_token_length)
+            if not flux1_checkbox
+            and not hunyuan_image_checkbox
+            and not anima_checkbox
+            and not lumina_checkbox
+            else None
+        ),
         "max_train_epochs": (
             int(max_train_epochs) if int(max_train_epochs) != 0 else None
         ),
@@ -1645,7 +2233,6 @@ def train_model(
         "noise_offset_random_strength": (
             noise_offset_random_strength if noise_offset_type == "Original" else None
         ),
-        "noise_offset_type": noise_offset_type,
         "optimizer_type": optimizer,
         "optimizer_args": (
             str(optimizer_args).replace('"', "").split()
@@ -1654,7 +2241,7 @@ def train_model(
         ),
         "output_dir": output_dir,
         "output_name": output_name,
-        "persistent_data_loader_workers": int(persistent_data_loader_workers),
+        "persistent_data_loader_workers": bool(persistent_data_loader_workers),
         "pretrained_model_name_or_path": pretrained_model_name_or_path,
         "prior_loss_weight": prior_loss_weight,
         "random_crop": random_crop,
@@ -1699,13 +2286,14 @@ def train_model(
         "text_encoder_lr": text_encoder_lr_list if text_encoder_lr_list != [] else None,
         "train_batch_size": train_batch_size,
         "train_data_dir": train_data_dir,
+        "train_inpainting": train_inpainting,
         "training_comment": training_comment,
         "unet_lr": unet_lr_float if unet_lr_float != 0.0 else None,
         "log_with": log_with,
-        "v2": v2,
+        "v2": v2 if not hunyuan_image_checkbox else None,
         "v_parameterization": v_parameterization,
         "v_pred_like_loss": v_pred_like_loss if v_pred_like_loss != 0 else None,
-        "vae": vae,
+        "vae": vae_value,
         "vae_batch_size": vae_batch_size if vae_batch_size != 0 else None,
         "wandb_api_key": wandb_api_key,
         "wandb_run_name": wandb_run_name if wandb_run_name != "" else output_name,
@@ -1738,12 +2326,14 @@ def train_model(
         # Flux.1 specific parameters
         # "cache_text_encoder_outputs": see previous assignment above for code
         # "cache_text_encoder_outputs_to_disk": see previous assignment above for code
-        "ae": ae if flux1_checkbox else None,
+        # model_type: only emit for chroma so default flux stays byte-compatible
+        # with pre-change configs (sd-scripts defaults to flux when omitted).
+        "model_type": "chroma" if is_chroma else None,
+        "ae": (lumina_ae if lumina_checkbox else ae if flux1_checkbox else None),
         # "clip_l": see previous assignment above for code
         "t5xxl": t5xxl_value,
-        "discrete_flow_shift": float(discrete_flow_shift) if flux1_checkbox else None,
-        "model_prediction_type": model_prediction_type if flux1_checkbox else None,
-        "timestep_sampling": timestep_sampling if flux1_checkbox else None,
+        # "discrete_flow_shift", "model_prediction_type", "timestep_sampling":
+        # see consolidated DiT family assignment below
         "split_mode": split_mode if flux1_checkbox else None,
         "t5xxl_max_token_length": (
             int(t5xxl_max_token_length) if flux1_checkbox else None
@@ -1754,13 +2344,165 @@ def train_model(
         "cpu_offload_checkpointing": (
             cpu_offload_checkpointing if flux1_checkbox else None
         ),
-        "blocks_to_swap": blocks_to_swap if flux1_checkbox or sd3_checkbox else None,
+        "blocks_to_swap": (
+            blocks_to_swap
+            if flux1_checkbox
+            or sd3_checkbox
+            or hunyuan_image_checkbox
+            or anima_checkbox
+            or lumina_checkbox
+            else None
+        ),
         "single_blocks_to_swap": single_blocks_to_swap if flux1_checkbox else None,
         "double_blocks_to_swap": double_blocks_to_swap if flux1_checkbox else None,
+        "show_timesteps": (
+            show_timesteps
+            if (flux1_checkbox or sd3_checkbox or anima_checkbox or lumina_checkbox)
+            and show_timesteps
+            else None
+        ),
+        "show_timesteps_resolution": (
+            show_timesteps_resolution
+            if (flux1_checkbox or sd3_checkbox or anima_checkbox or lumina_checkbox)
+            and show_timesteps
+            else None
+        ),
+        # HunyuanImage-2.1 specific parameters
+        "text_encoder": hunyuan_text_encoder if hunyuan_image_checkbox else None,
+        "byt5": hunyuan_byt5 if hunyuan_image_checkbox else None,
+        "discrete_flow_shift": (
+            float(lumina_discrete_flow_shift)
+            if lumina_checkbox
+            else (
+                float(anima_discrete_flow_shift)
+                if anima_checkbox
+                else (
+                    float(hunyuan_discrete_flow_shift)
+                    if hunyuan_image_checkbox
+                    else float(discrete_flow_shift) if flux1_checkbox else None
+                )
+            )
+        ),
+        "model_prediction_type": (
+            lumina_model_prediction_type
+            if lumina_checkbox
+            else (
+                hunyuan_model_prediction_type
+                if hunyuan_image_checkbox
+                else model_prediction_type if flux1_checkbox else None
+            )
+        ),
+        "timestep_sampling": (
+            lumina_timestep_sampling
+            if lumina_checkbox
+            else (
+                anima_timestep_sampling
+                if anima_checkbox
+                else (
+                    hunyuan_timestep_sampling
+                    if hunyuan_image_checkbox
+                    else timestep_sampling if flux1_checkbox else None
+                )
+            )
+        ),
+        "sigmoid_scale": (
+            float(lumina_sigmoid_scale)
+            if lumina_checkbox
+            else (
+                float(anima_sigmoid_scale)
+                if anima_checkbox
+                else float(hunyuan_sigmoid_scale) if hunyuan_image_checkbox else None
+            )
+        ),
+        "attn_mode": (
+            anima_attn_mode
+            if anima_checkbox and anima_attn_mode != "torch"
+            else (hunyuan_attn_mode if hunyuan_image_checkbox else None)
+        ),
+        "split_attn": (
+            anima_split_attn
+            if anima_checkbox
+            else hunyuan_split_attn if hunyuan_image_checkbox else None
+        ),
+        "fp8_scaled": hunyuan_fp8_scaled if hunyuan_image_checkbox else None,
+        "fp8_vl": hunyuan_fp8_vl if hunyuan_image_checkbox else None,
+        "text_encoder_cpu": (
+            hunyuan_text_encoder_cpu if hunyuan_image_checkbox else None
+        ),
+        "vae_chunk_size": (
+            int(anima_vae_chunk_size)
+            if anima_checkbox and anima_vae_chunk_size
+            else (
+                int(hunyuan_vae_chunk_size)
+                if hunyuan_image_checkbox and hunyuan_vae_chunk_size
+                else None
+            )
+        ),
+        # Lumina Image 2.0 specific parameters
+        "gemma2": lumina_gemma2 if lumina_checkbox else None,
+        "gemma2_max_token_length": (
+            int(lumina_gemma2_max_token_length)
+            if lumina_checkbox and lumina_gemma2_max_token_length
+            else None
+        ),
+        "system_prompt": (
+            lumina_system_prompt if lumina_checkbox and lumina_system_prompt else None
+        ),
+        "use_flash_attn": lumina_use_flash_attn if lumina_checkbox else None,
+        "use_sage_attn": lumina_use_sage_attn if lumina_checkbox else None,
+        # Anima specific parameters
+        "qwen3": anima_qwen3 if anima_checkbox else None,
+        "llm_adapter_path": (
+            anima_llm_adapter_path
+            if anima_checkbox and anima_llm_adapter_path
+            else None
+        ),
+        "t5_tokenizer_path": (
+            anima_t5_tokenizer_path
+            if anima_checkbox and anima_t5_tokenizer_path
+            else None
+        ),
+        "qwen3_max_token_length": (
+            int(anima_qwen3_max_token_length) if anima_checkbox else None
+        ),
+        "t5_max_token_length": (
+            int(anima_t5_max_token_length) if anima_checkbox else None
+        ),
+        "vae_disable_cache": anima_vae_disable_cache if anima_checkbox else None,
+        "unsloth_offload_checkpointing": (
+            anima_unsloth_offload_checkpointing if anima_checkbox else None
+        ),
+        "qwen_image_vae_2d": (anima_qwen_image_vae_2d if anima_checkbox else None),
+        # `--compile` (per-block) and `--torch_compile` (accelerate dynamo) are
+        # mutually exclusive at the backend; the GUI already prevents both
+        # checkboxes from being enabled together (see class_anima.py).
+        "compile": anima_compile if anima_checkbox else None,
+        "torch_compile": anima_torch_compile if anima_checkbox else None,
+        "compile_backend": (
+            anima_compile_backend if anima_checkbox and anima_compile else None
+        ),
+        "compile_mode": (
+            anima_compile_mode if anima_checkbox and anima_compile else None
+        ),
+        "compile_dynamic": (
+            anima_compile_dynamic
+            if anima_checkbox and anima_compile and anima_compile_dynamic != "auto"
+            else None
+        ),
+        "compile_fullgraph": (
+            anima_compile_fullgraph if anima_checkbox and anima_compile else None
+        ),
+        "compile_cache_size_limit": (
+            int(anima_compile_cache_size_limit)
+            if anima_checkbox and anima_compile and anima_compile_cache_size_limit
+            else None
+        ),
     }
 
     # Given dictionary `config_toml_data`
     # Remove all values = ""
+    # NOTE: `0.0 in [False]` is True in Python, so guidance_scale=0.0 is
+    # dropped here. Chroma re-injects it immediately below.
     config_toml_data = {
         key: value
         for key, value in config_toml_data.items()
@@ -1769,19 +2511,23 @@ def train_model(
 
     config_toml_data["max_data_loader_n_workers"] = int(max_data_loader_n_workers)
 
+    # Chroma backend contract (flux_train_network.py):
+    # - apply_t5_attn_mask is hard-required (assert)
+    # - guidance_scale=0.0 is required by docs; the filter above drops 0.0
+    #   because 0.0 == False in Python, so re-emit explicitly
+    if is_chroma:
+        config_toml_data["apply_t5_attn_mask"] = True
+        config_toml_data["guidance_scale"] = float(guidance_scale)
+
     # Sort the dictionary by keys
     config_toml_data = dict(sorted(config_toml_data.items()))
 
     current_datetime = datetime.now()
     formatted_datetime = current_datetime.strftime("%Y%m%d-%H%M%S")
-    tmpfilename = rf"{output_dir}/config_lora-{formatted_datetime}.toml"
+    tmpfilename = join_config_path(output_dir, f"config_lora-{formatted_datetime}.toml")
 
-    # Save the updated TOML data back to the file
-    with open(tmpfilename, "w", encoding="utf-8") as toml_file:
-        toml.dump(config_toml_data, toml_file)
-
-        if not os.path.exists(toml_file.name):
-            log.error(f"Failed to write TOML file: {toml_file.name}")
+    if not write_toml_config(tmpfilename, config_toml_data, headless=headless):
+        return TRAIN_BUTTON_VISIBLE
 
     run_cmd.append("--config_file")
     run_cmd.append(rf"{tmpfilename}")
@@ -1800,16 +2546,14 @@ def train_model(
         # Saving config file for model
         current_datetime = datetime.now()
         formatted_datetime = current_datetime.strftime("%Y%m%d-%H%M%S")
-        # config_dir = os.path.dirname(os.path.dirname(train_data_dir))
-        file_path = os.path.join(output_dir, f"{output_name}_{formatted_datetime}.json")
+        file_path = join_config_path(
+            output_dir, f"{output_name}_{formatted_datetime}.json"
+        )
 
         log.info(f"Saving training config to {file_path}...")
 
-        SaveConfigFile(
-            parameters=parameters,
-            file_path=file_path,
-            exclusion=["file_path", "save_as", "headless", "print_only"],
-        )
+        if not try_save_training_config(parameters, file_path, headless=headless):
+            return TRAIN_BUTTON_VISIBLE
 
         # log.info(run_cmd)
         env = setup_environment()
@@ -1834,16 +2578,12 @@ def lora_tab(
     logging_dir_input=gr.Dropdown(),
     headless=False,
     config: KohyaSSGUIConfig = {},
-    use_shell_flag: bool = False,
 ):
     dummy_db_true = gr.Checkbox(value=True, visible=False)
     dummy_db_false = gr.Checkbox(value=False, visible=False)
     dummy_headless = gr.Checkbox(value=headless, visible=False)
 
-    global use_shell
-    use_shell = use_shell_flag
-
-    with gr.Tab("Training"), gr.Column(variant="compact") as tab:
+    with gr.Tab("Training"), gr.Column(variant="compact"):
         gr.Markdown(
             "Train a custom model using kohya train network LoRA python code..."
         )
@@ -1888,25 +2628,6 @@ def lora_tab(
 
         with gr.Accordion("Parameters", open=False), gr.Column():
 
-            def list_presets(path):
-                json_files = []
-
-                # Insert an empty string at the beginning
-                # json_files.insert(0, "none")
-
-                for file in os.listdir(path):
-                    if file.endswith(".json"):
-                        json_files.append(os.path.splitext(file)[0])
-
-                user_presets_path = os.path.join(path, "user_presets")
-                if os.path.isdir(user_presets_path):
-                    for file in os.listdir(user_presets_path):
-                        if file.endswith(".json"):
-                            preset_name = os.path.splitext(file)[0]
-                            json_files.append(os.path.join("user_presets", preset_name))
-
-                return json_files
-
             training_preset = gr.Dropdown(
                 label="Presets",
                 choices=["none"] + list_presets(rf"{presets_dir}/lora"),
@@ -1919,12 +2640,16 @@ def lora_tab(
                     LoRA_type = gr.Dropdown(
                         label="LoRA type",
                         choices=[
+                            "Anima",
                             "Flux1",
                             "Flux1 OFT",
+                            "HunyuanImage-2.1",
                             "Kohya DyLoRA",
                             "Kohya LoCon",
+                            "Kohya LoHa",
+                            "Kohya LoKr",
                             "LoRA-FA",
-                            "LyCORIS/iA3",
+                            "Lumina",
                             "LyCORIS/BOFT",
                             "LyCORIS/Diag-OFT",
                             "LyCORIS/DyLoRA",
@@ -1951,6 +2676,7 @@ def lora_tab(
                             network_weights = gr.Textbox(
                                 label="Network weights",
                                 placeholder="(Optional)",
+                                value="",
                                 info="Path to an existing LoRA network weights to resume training from",
                             )
                             network_weights_file = gr.Button(
@@ -1979,10 +2705,25 @@ def lora_tab(
                 )
 
                 with gr.Row():
+                    train_inpainting = gr.Checkbox(
+                        label="Train inpainting model",
+                        value=config.get("basic.train_inpainting", False),
+                        info='Trains a 9-channel inpainting model with randomly generated masks (train_network.py/sdxl_train_network.py only). Incompatible with "Cache latents".',
+                    )
+                train_inpainting.change(
+                    train_inpainting_changed,
+                    inputs=[train_inpainting],
+                    outputs=[
+                        basic_training.cache_latents,
+                        basic_training.cache_latents_to_disk,
+                    ],
+                )
+
+                with gr.Row():
                     text_encoder_lr = gr.Number(
                         label="Text Encoder learning rate",
-                        value=0,
-                        info="(Optional) Set CLIP-L and T5XXL learning rates.",
+                        value=DEFAULT_TEXT_ENCODER_LR,
+                        info=TEXT_ENCODER_LR_INFO,
                         minimum=0,
                         maximum=1,
                     )
@@ -1997,8 +2738,8 @@ def lora_tab(
 
                     unet_lr = gr.Number(
                         label="Unet learning rate",
-                        value=0.0001,
-                        info="(Optional)",
+                        value=DEFAULT_UNET_LR,
+                        info="(Optional) 0 = do not train UNet (text-encoder-only when TE LR is non-zero).",
                         minimum=0,
                         maximum=1,
                     )
@@ -2212,7 +2953,7 @@ def lora_tab(
                         inputs=[train_lora_ggpo],
                         outputs=[ggpo_row],
                     )
-                
+
                 # Update the visibility of the train lora ggpo row based on the model type being Flux.1
                 source_model.flux1_checkbox.change(
                     lambda flux1_checkbox: gr.Row(visible=flux1_checkbox),
@@ -2223,10 +2964,10 @@ def lora_tab(
                 # Show or hide LoCon conv settings depending on LoRA type selection
                 def update_LoRA_settings(
                     LoRA_type,
-                    conv_dim,
-                    network_dim,
-                ):
+                ) -> tuple:
                     log.debug("LoRA type changed...")
+
+                    regularizer_vis = regularizer_controls_visible(LoRA_type)
 
                     lora_settings_config = {
                         "network_row": {
@@ -2234,10 +2975,14 @@ def lora_tab(
                             "update_params": {
                                 "visible": LoRA_type
                                 in {
+                                    "Anima",
                                     "Flux1",
                                     "Flux1 OFT",
+                                    "HunyuanImage-2.1",
                                     "Kohya DyLoRA",
                                     "Kohya LoCon",
+                                    "Kohya LoHa",
+                                    "Kohya LoKr",
                                     "LoRA-FA",
                                     "LyCORIS/BOFT",
                                     "LyCORIS/Diag-OFT",
@@ -2258,6 +3003,8 @@ def lora_tab(
                                     "LoCon",
                                     "Kohya DyLoRA",
                                     "Kohya LoCon",
+                                    "Kohya LoHa",
+                                    "Kohya LoKr",
                                     "LoRA-FA",
                                     "LyCORIS/BOFT",
                                     "LyCORIS/Diag-OFT",
@@ -2274,8 +3021,10 @@ def lora_tab(
                             "update_params": {
                                 "visible": LoRA_type
                                 in {
+                                    "Anima",
                                     "Flux1",
                                     "Flux1 OFT",
+                                    "HunyuanImage-2.1",
                                     "Standard",
                                     "Kohya DyLoRA",
                                     "Kohya LoCon",
@@ -2288,12 +3037,16 @@ def lora_tab(
                             "update_params": {
                                 "visible": LoRA_type
                                 in {
+                                    "Anima",
                                     "Flux1",
                                     "Flux1 OFT",
+                                    "HunyuanImage-2.1",
                                     "Standard",
                                     "LoCon",
                                     "Kohya DyLoRA",
                                     "Kohya LoCon",
+                                    "Kohya LoHa",
+                                    "Kohya LoKr",
                                     "LoRA-FA",
                                     "LyCORIS/BOFT",
                                     "LyCORIS/Diag-OFT",
@@ -2310,12 +3063,16 @@ def lora_tab(
                             "update_params": {
                                 "visible": LoRA_type
                                 in {
+                                    "Anima",
                                     "Flux1",
                                     "Flux1 OFT",
+                                    "HunyuanImage-2.1",
                                     "Standard",
                                     "LoCon",
                                     "Kohya DyLoRA",
                                     "Kohya LoCon",
+                                    "Kohya LoHa",
+                                    "Kohya LoKr",
                                     "LoRA-FA",
                                     "LyCORIS/BOFT",
                                     "LyCORIS/Diag-OFT",
@@ -2332,12 +3089,16 @@ def lora_tab(
                             "update_params": {
                                 "visible": LoRA_type
                                 in {
+                                    "Anima",
                                     "Flux1",
                                     "Flux1 OFT",
+                                    "HunyuanImage-2.1",
                                     "Standard",
                                     "LoCon",
                                     "Kohya DyLoRA",
                                     "Kohya LoCon",
+                                    "Kohya LoHa",
+                                    "Kohya LoKr",
                                     "LoRA-FA",
                                     "LyCORIS/BOFT",
                                     "LyCORIS/Diag-OFT",
@@ -2354,6 +3115,7 @@ def lora_tab(
                             "update_params": {
                                 "visible": LoRA_type
                                 in {
+                                    "Kohya LoKr",
                                     "LyCORIS/LoKr",
                                 },
                             },
@@ -2372,7 +3134,16 @@ def lora_tab(
                                     }
                                     else 512
                                 ),
-                                "value": conv_dim,  # if conv_dim > 512 else conv_dim,
+                                # GH #3606 / #1846: never echo the slider value
+                                # back here. When a config file is loaded,
+                                # LoRA_type and conv_dim/network_dim are set in
+                                # the same event; reading the slider as an input
+                                # snapshot captures the PRE-load value and
+                                # overwrites the loaded one (the race that made
+                                # Network/Convolution Rank reset to the default
+                                # until the config was loaded a second time).
+                                # Gradio keeps the current value and clamps it
+                                # client-side when the maximum shrinks.
                             },
                         },
                         "network_dim": {
@@ -2389,7 +3160,7 @@ def lora_tab(
                                     }
                                     else 512
                                 ),
-                                "value": network_dim,  # if network_dim > 512 else network_dim,
+                                # See the conv_dim comment above (GH #3606).
                             },
                         },
                         "bypass_mode": {
@@ -2428,6 +3199,8 @@ def lora_tab(
                             "update_params": {
                                 "visible": LoRA_type
                                 in {
+                                    "Kohya LoHa",
+                                    "Kohya LoKr",
                                     "LyCORIS/BOFT",
                                     "LyCORIS/Diag-OFT",
                                     "LyCORIS/DyLoRA",
@@ -2513,80 +3286,25 @@ def lora_tab(
                         "scale_weight_norms": {
                             "gr_type": gr.Slider,
                             "update_params": {
-                                "visible": LoRA_type
-                                in {
-                                    "LoCon",
-                                    "Kohya DyLoRA",
-                                    "Kohya LoCon",
-                                    "LoRA-FA",
-                                    "LyCORIS/DyLoRA",
-                                    "LyCORIS/GLoRA",
-                                    "LyCORIS/LoHa",
-                                    "LyCORIS/LoCon",
-                                    "LyCORIS/LoKr",
-                                    "Standard",
-                                },
+                                "visible": regularizer_vis["scale_weight_norms"],
                             },
                         },
                         "network_dropout": {
                             "gr_type": gr.Slider,
                             "update_params": {
-                                "visible": LoRA_type
-                                in {
-                                    "LoCon",
-                                    "Kohya DyLoRA",
-                                    "Kohya LoCon",
-                                    "LoRA-FA",
-                                    "LyCORIS/BOFT",
-                                    "LyCORIS/Diag-OFT",
-                                    "LyCORIS/DyLoRA",
-                                    "LyCORIS/GLoRA",
-                                    "LyCORIS/LoCon",
-                                    "LyCORIS/LoHa",
-                                    "LyCORIS/LoKr",
-                                    "LyCORIS/Native Fine-Tuning",
-                                    "Standard",
-                                },
+                                "visible": regularizer_vis["network_dropout"],
                             },
                         },
                         "rank_dropout": {
                             "gr_type": gr.Slider,
                             "update_params": {
-                                "visible": LoRA_type
-                                in {
-                                    "LoCon",
-                                    "Kohya DyLoRA",
-                                    "LyCORIS/BOFT",
-                                    "LyCORIS/Diag-OFT",
-                                    "LyCORIS/GLoRA",
-                                    "LyCORIS/LoCon",
-                                    "LyCORIS/LoHa",
-                                    "LyCORIS/LoKR",
-                                    "Kohya LoCon",
-                                    "LoRA-FA",
-                                    "LyCORIS/Native Fine-Tuning",
-                                    "Standard",
-                                },
+                                "visible": regularizer_vis["rank_dropout"],
                             },
                         },
                         "module_dropout": {
                             "gr_type": gr.Slider,
                             "update_params": {
-                                "visible": LoRA_type
-                                in {
-                                    "LoCon",
-                                    "LyCORIS/BOFT",
-                                    "LyCORIS/Diag-OFT",
-                                    "Kohya DyLoRA",
-                                    "LyCORIS/GLoRA",
-                                    "LyCORIS/LoCon",
-                                    "LyCORIS/LoHa",
-                                    "LyCORIS/LoKR",
-                                    "Kohya LoCon",
-                                    "LyCORIS/Native Fine-Tuning",
-                                    "LoRA-FA",
-                                    "Standard",
-                                },
+                                "visible": regularizer_vis["module_dropout"],
                             },
                         },
                         "LyCORIS_preset": {
@@ -2621,6 +3339,8 @@ def lora_tab(
                             "update_params": {
                                 "visible": LoRA_type
                                 in {
+                                    "Kohya LoHa",
+                                    "Kohya LoKr",
                                     "LyCORIS/DyLoRA",
                                     "LyCORIS/iA3",
                                     "LyCORIS/BOFT",
@@ -2640,12 +3360,14 @@ def lora_tab(
                                 in {
                                     "LoCon",
                                     "Kohya DyLoRA",
+                                    "Kohya LoHa",
+                                    "Kohya LoKr",
                                     "LyCORIS/BOFT",
                                     "LyCORIS/Diag-OFT",
                                     "LyCORIS/GLoRA",
                                     "LyCORIS/LoCon",
                                     "LyCORIS/LoHa",
-                                    "LyCORIS/LoKR",
+                                    "LyCORIS/LoKr",
                                     "Kohya LoCon",
                                     "LoRA-FA",
                                     "LyCORIS/Native Fine-Tuning",
@@ -2673,6 +3395,27 @@ def lora_tab(
             # Add SD3 Parameters
             sd3_training = sd3Training(
                 headless=headless, config=config, sd3_checkbox=source_model.sd3_checkbox
+            )
+
+            # Add HunyuanImage-2.1 Parameters
+            hunyuan_image_training = hunyuanImageTraining(
+                headless=headless,
+                config=config,
+                hunyuan_image_checkbox=source_model.hunyuan_image_checkbox,
+            )
+
+            # Add Anima Parameters
+            anima_training = animaTraining(
+                headless=headless,
+                config=config,
+                anima_checkbox=source_model.anima_checkbox,
+            )
+
+            # Add Lumina Image 2.0 Parameters
+            lumina_training = luminaTraining(
+                headless=headless,
+                config=config,
+                lumina_checkbox=source_model.lumina_checkbox,
             )
 
             with gr.Accordion(
@@ -2743,13 +3486,11 @@ def lora_tab(
                 "HuggingFace", open=False, elem_classes="huggingface_background"
             ):
                 huggingface = HuggingFace(config=config)
-            
+
             LoRA_type.change(
                 update_LoRA_settings,
                 inputs=[
                     LoRA_type,
-                    conv_dim,
-                    network_dim,
                 ],
                 outputs=[
                     network_row,
@@ -2793,276 +3534,521 @@ def lora_tab(
         # Setup gradio tensorboard buttons
         TensorboardManager(headless=headless, logging_dir=folders.logging_dir)
 
-        settings_list = [
-            source_model.pretrained_model_name_or_path,
-            source_model.v2,
-            source_model.v_parameterization,
-            source_model.sdxl_checkbox,
-            source_model.flux1_checkbox,
-            source_model.dataset_config,
-            source_model.save_model_as,
-            source_model.save_precision,
-            source_model.train_data_dir,
-            source_model.output_name,
-            source_model.model_list,
-            source_model.training_comment,
-            folders.logging_dir,
-            folders.reg_data_dir,
-            folders.output_dir,
-            basic_training.max_resolution,
-            basic_training.learning_rate,
-            basic_training.lr_scheduler,
-            basic_training.lr_warmup,
-            basic_training.lr_warmup_steps,
-            basic_training.train_batch_size,
-            basic_training.epoch,
-            basic_training.save_every_n_epochs,
-            basic_training.seed,
-            basic_training.cache_latents,
-            basic_training.cache_latents_to_disk,
-            basic_training.caption_extension,
-            basic_training.enable_bucket,
-            basic_training.stop_text_encoder_training,
-            basic_training.min_bucket_reso,
-            basic_training.max_bucket_reso,
-            basic_training.max_train_epochs,
-            basic_training.max_train_steps,
-            basic_training.lr_scheduler_num_cycles,
-            basic_training.lr_scheduler_power,
-            basic_training.optimizer,
-            basic_training.optimizer_args,
-            basic_training.lr_scheduler_args,
-            basic_training.lr_scheduler_type,
-            basic_training.max_grad_norm,
-            accelerate_launch.mixed_precision,
-            accelerate_launch.num_cpu_threads_per_process,
-            accelerate_launch.num_processes,
-            accelerate_launch.num_machines,
-            accelerate_launch.multi_gpu,
-            accelerate_launch.gpu_ids,
-            accelerate_launch.main_process_port,
-            accelerate_launch.dynamo_backend,
-            accelerate_launch.dynamo_mode,
-            accelerate_launch.dynamo_use_fullgraph,
-            accelerate_launch.dynamo_use_dynamic,
-            accelerate_launch.extra_accelerate_launch_args,
-            advanced_training.gradient_checkpointing,
-            advanced_training.fp8_base,
-            advanced_training.fp8_base_unet,
-            advanced_training.full_fp16,
-            advanced_training.highvram,
-            advanced_training.lowvram,
-            advanced_training.xformers,
-            advanced_training.shuffle_caption,
-            advanced_training.save_state,
-            advanced_training.save_state_on_train_end,
-            advanced_training.resume,
-            advanced_training.prior_loss_weight,
-            advanced_training.color_aug,
-            advanced_training.flip_aug,
-            advanced_training.masked_loss,
-            advanced_training.clip_skip,
-            advanced_training.gradient_accumulation_steps,
-            advanced_training.mem_eff_attn,
-            advanced_training.max_token_length,
-            advanced_training.max_data_loader_n_workers,
-            advanced_training.keep_tokens,
-            advanced_training.persistent_data_loader_workers,
-            advanced_training.bucket_no_upscale,
-            advanced_training.random_crop,
-            advanced_training.bucket_reso_steps,
-            advanced_training.v_pred_like_loss,
-            advanced_training.caption_dropout_every_n_epochs,
-            advanced_training.caption_dropout_rate,
-            advanced_training.noise_offset_type,
-            advanced_training.noise_offset,
-            advanced_training.noise_offset_random_strength,
-            advanced_training.adaptive_noise_scale,
-            advanced_training.multires_noise_iterations,
-            advanced_training.multires_noise_discount,
-            advanced_training.ip_noise_gamma,
-            advanced_training.ip_noise_gamma_random_strength,
-            advanced_training.additional_parameters,
-            advanced_training.loss_type,
-            advanced_training.huber_schedule,
-            advanced_training.huber_c,
-            advanced_training.huber_scale,
-            advanced_training.vae_batch_size,
-            advanced_training.min_snr_gamma,
-            advanced_training.save_every_n_steps,
-            advanced_training.save_last_n_steps,
-            advanced_training.save_last_n_steps_state,
-            advanced_training.save_last_n_epochs,
-            advanced_training.save_last_n_epochs_state,
-            advanced_training.skip_cache_check,
-            advanced_training.log_with,
-            advanced_training.wandb_api_key,
-            advanced_training.wandb_run_name,
-            advanced_training.log_tracker_name,
-            advanced_training.log_tracker_config,
-            advanced_training.log_config,
-            advanced_training.scale_v_pred_loss_like_noise_pred,
-            advanced_training.full_bf16,
-            advanced_training.min_timestep,
-            advanced_training.max_timestep,
-            advanced_training.vae,
-            advanced_training.weighted_captions,
-            advanced_training.debiased_estimation_loss,
-            sdxl_params.sdxl_cache_text_encoder_outputs,
-            sdxl_params.sdxl_no_half_vae,
-            text_encoder_lr,
-            t5xxl_lr,
-            unet_lr,
-            network_dim,
-            network_weights,
-            dim_from_weights,
-            network_alpha,
-            LoRA_type,
-            factor,
-            bypass_mode,
-            dora_wd,
-            use_cp,
-            use_tucker,
-            use_scalar,
-            rank_dropout_scale,
-            constrain,
-            rescaled,
-            train_norm,
-            decompose_both,
-            train_on_input,
-            conv_dim,
-            conv_alpha,
-            sample.sample_every_n_steps,
-            sample.sample_every_n_epochs,
-            sample.sample_sampler,
-            sample.sample_prompts,
-            down_lr_weight,
-            mid_lr_weight,
-            up_lr_weight,
-            block_lr_zero_threshold,
-            block_dims,
-            block_alphas,
-            conv_block_dims,
-            conv_block_alphas,
-            unit,
-            scale_weight_norms,
-            network_dropout,
-            rank_dropout,
-            module_dropout,
-            LyCORIS_preset,
-            loraplus_lr_ratio,
-            loraplus_text_encoder_lr_ratio,
-            loraplus_unet_lr_ratio,
-            train_lora_ggpo,
-            ggpo_sigma,
-            ggpo_beta,
-            huggingface.huggingface_repo_id,
-            huggingface.huggingface_token,
-            huggingface.huggingface_repo_type,
-            huggingface.huggingface_repo_visibility,
-            huggingface.huggingface_path_in_repo,
-            huggingface.save_state_to_huggingface,
-            huggingface.resume_from_huggingface,
-            huggingface.async_upload,
-            metadata.metadata_author,
-            metadata.metadata_description,
-            metadata.metadata_license,
-            metadata.metadata_tags,
-            metadata.metadata_title,
-            # Flux1 parameters
-            flux1_training.flux1_cache_text_encoder_outputs,
-            flux1_training.flux1_cache_text_encoder_outputs_to_disk,
-            flux1_training.ae,
-            flux1_training.clip_l,
-            flux1_training.t5xxl,
-            flux1_training.discrete_flow_shift,
-            flux1_training.model_prediction_type,
-            flux1_training.timestep_sampling,
-            flux1_training.split_mode,
-            flux1_training.train_blocks,
-            flux1_training.t5xxl_max_token_length,
-            flux1_training.enable_all_linear,
-            flux1_training.guidance_scale,
-            flux1_training.mem_eff_save,
-            flux1_training.apply_t5_attn_mask,
-            flux1_training.split_qkv,
-            flux1_training.train_t5xxl,
-            flux1_training.cpu_offload_checkpointing,
-            advanced_training.blocks_to_swap,
-            flux1_training.single_blocks_to_swap,
-            flux1_training.double_blocks_to_swap,
-            flux1_training.img_attn_dim,
-            flux1_training.img_mlp_dim,
-            flux1_training.img_mod_dim,
-            flux1_training.single_dim,
-            flux1_training.txt_attn_dim,
-            flux1_training.txt_mlp_dim,
-            flux1_training.txt_mod_dim,
-            flux1_training.single_mod_dim,
-            flux1_training.in_dims,
-            flux1_training.train_double_block_indices,
-            flux1_training.train_single_block_indices,
-            # SD3 Parameters
-            sd3_training.sd3_cache_text_encoder_outputs,
-            sd3_training.sd3_cache_text_encoder_outputs_to_disk,
-            sd3_training.sd3_fused_backward_pass,
-            sd3_training.clip_g,
-            sd3_training.clip_g_dropout_rate,
-            sd3_training.clip_l,
-            sd3_training.clip_l_dropout_rate,
-            sd3_training.disable_mmap_load_safetensors,
-            sd3_training.enable_scaled_pos_embed,
-            sd3_training.logit_mean,
-            sd3_training.logit_std,
-            sd3_training.mode_scale,
-            sd3_training.pos_emb_random_crop_rate,
-            sd3_training.save_clip,
-            sd3_training.save_t5xxl,
-            sd3_training.t5_dropout_rate,
-            sd3_training.t5xxl,
-            sd3_training.t5xxl_device,
-            sd3_training.t5xxl_dtype,
-            sd3_training.sd3_text_encoder_batch_size,
-            sd3_training.weighting_scheme,
-            source_model.sd3_checkbox,
+        FIELD_REGISTRY = [
+            (
+                "pretrained_model_name_or_path",
+                source_model.pretrained_model_name_or_path,
+            ),
+            ("v2", source_model.v2),
+            ("v_parameterization", source_model.v_parameterization),
+            ("sdxl", source_model.sdxl_checkbox),
+            ("flux1_checkbox", source_model.flux1_checkbox),
+            ("dataset_config", source_model.dataset_config),
+            ("save_model_as", source_model.save_model_as),
+            ("save_precision", source_model.save_precision),
+            ("train_data_dir", source_model.train_data_dir),
+            ("output_name", source_model.output_name),
+            ("model_list", source_model.model_list),
+            ("training_comment", source_model.training_comment),
+            ("logging_dir", folders.logging_dir),
+            ("reg_data_dir", folders.reg_data_dir),
+            ("output_dir", folders.output_dir),
+            ("max_resolution", basic_training.max_resolution),
+            ("learning_rate", basic_training.learning_rate),
+            ("lr_scheduler", basic_training.lr_scheduler),
+            ("lr_warmup", basic_training.lr_warmup),
+            ("lr_warmup_steps", basic_training.lr_warmup_steps),
+            ("train_batch_size", basic_training.train_batch_size),
+            ("epoch", basic_training.epoch),
+            ("save_every_n_epochs", basic_training.save_every_n_epochs),
+            ("seed", basic_training.seed),
+            ("cache_latents", basic_training.cache_latents),
+            ("cache_latents_to_disk", basic_training.cache_latents_to_disk),
+            ("train_inpainting", train_inpainting),
+            ("caption_extension", basic_training.caption_extension),
+            ("enable_bucket", basic_training.enable_bucket),
+            ("stop_text_encoder_training", basic_training.stop_text_encoder_training),
+            ("min_bucket_reso", basic_training.min_bucket_reso),
+            ("max_bucket_reso", basic_training.max_bucket_reso),
+            ("max_train_epochs", basic_training.max_train_epochs),
+            ("max_train_steps", basic_training.max_train_steps),
+            ("lr_scheduler_num_cycles", basic_training.lr_scheduler_num_cycles),
+            ("lr_scheduler_power", basic_training.lr_scheduler_power),
+            ("optimizer", basic_training.optimizer),
+            ("optimizer_args", basic_training.optimizer_args),
+            ("lr_scheduler_args", basic_training.lr_scheduler_args),
+            ("lr_scheduler_type", basic_training.lr_scheduler_type),
+            ("max_grad_norm", basic_training.max_grad_norm),
+            ("mixed_precision", accelerate_launch.mixed_precision),
+            (
+                "num_cpu_threads_per_process",
+                accelerate_launch.num_cpu_threads_per_process,
+            ),
+            ("num_processes", accelerate_launch.num_processes),
+            ("num_machines", accelerate_launch.num_machines),
+            ("multi_gpu", accelerate_launch.multi_gpu),
+            ("gpu_ids", accelerate_launch.gpu_ids),
+            ("main_process_port", accelerate_launch.main_process_port),
+            ("dynamo_backend", accelerate_launch.dynamo_backend),
+            ("dynamo_mode", accelerate_launch.dynamo_mode),
+            ("dynamo_use_fullgraph", accelerate_launch.dynamo_use_fullgraph),
+            ("dynamo_use_dynamic", accelerate_launch.dynamo_use_dynamic),
+            (
+                "extra_accelerate_launch_args",
+                accelerate_launch.extra_accelerate_launch_args,
+            ),
+            ("gradient_checkpointing", advanced_training.gradient_checkpointing),
+            ("fp8_base", advanced_training.fp8_base),
+            ("fp8_base_unet", advanced_training.fp8_base_unet),
+            ("full_fp16", advanced_training.full_fp16),
+            ("highvram", advanced_training.highvram),
+            ("lowvram", advanced_training.lowvram),
+            ("xformers", advanced_training.xformers),
+            ("shuffle_caption", advanced_training.shuffle_caption),
+            ("save_state", advanced_training.save_state),
+            ("save_state_on_train_end", advanced_training.save_state_on_train_end),
+            ("resume", advanced_training.resume),
+            ("prior_loss_weight", advanced_training.prior_loss_weight),
+            ("color_aug", advanced_training.color_aug),
+            ("flip_aug", advanced_training.flip_aug),
+            ("masked_loss", advanced_training.masked_loss),
+            ("clip_skip", advanced_training.clip_skip),
+            (
+                "gradient_accumulation_steps",
+                advanced_training.gradient_accumulation_steps,
+            ),
+            ("mem_eff_attn", advanced_training.mem_eff_attn),
+            ("max_token_length", advanced_training.max_token_length),
+            ("max_data_loader_n_workers", advanced_training.max_data_loader_n_workers),
+            ("keep_tokens", advanced_training.keep_tokens),
+            (
+                "persistent_data_loader_workers",
+                advanced_training.persistent_data_loader_workers,
+            ),
+            ("bucket_no_upscale", advanced_training.bucket_no_upscale),
+            ("random_crop", advanced_training.random_crop),
+            ("bucket_reso_steps", advanced_training.bucket_reso_steps),
+            ("v_pred_like_loss", advanced_training.v_pred_like_loss),
+            (
+                "caption_dropout_every_n_epochs",
+                advanced_training.caption_dropout_every_n_epochs,
+            ),
+            ("caption_dropout_rate", advanced_training.caption_dropout_rate),
+            ("noise_offset_type", advanced_training.noise_offset_type),
+            ("noise_offset", advanced_training.noise_offset),
+            (
+                "noise_offset_random_strength",
+                advanced_training.noise_offset_random_strength,
+            ),
+            ("adaptive_noise_scale", advanced_training.adaptive_noise_scale),
+            ("multires_noise_iterations", advanced_training.multires_noise_iterations),
+            ("multires_noise_discount", advanced_training.multires_noise_discount),
+            ("ip_noise_gamma", advanced_training.ip_noise_gamma),
+            (
+                "ip_noise_gamma_random_strength",
+                advanced_training.ip_noise_gamma_random_strength,
+            ),
+            ("additional_parameters", advanced_training.additional_parameters),
+            ("loss_type", advanced_training.loss_type),
+            ("huber_schedule", advanced_training.huber_schedule),
+            ("huber_c", advanced_training.huber_c),
+            ("huber_scale", advanced_training.huber_scale),
+            ("vae_batch_size", advanced_training.vae_batch_size),
+            ("min_snr_gamma", advanced_training.min_snr_gamma),
+            ("save_every_n_steps", advanced_training.save_every_n_steps),
+            ("save_last_n_steps", advanced_training.save_last_n_steps),
+            ("save_last_n_steps_state", advanced_training.save_last_n_steps_state),
+            ("save_last_n_epochs", advanced_training.save_last_n_epochs),
+            ("save_last_n_epochs_state", advanced_training.save_last_n_epochs_state),
+            ("skip_cache_check", advanced_training.skip_cache_check),
+            ("log_with", advanced_training.log_with),
+            ("wandb_api_key", advanced_training.wandb_api_key),
+            ("wandb_run_name", advanced_training.wandb_run_name),
+            ("log_tracker_name", advanced_training.log_tracker_name),
+            ("log_tracker_config", advanced_training.log_tracker_config),
+            ("log_config", advanced_training.log_config),
+            (
+                "scale_v_pred_loss_like_noise_pred",
+                advanced_training.scale_v_pred_loss_like_noise_pred,
+            ),
+            ("full_bf16", advanced_training.full_bf16),
+            ("min_timestep", advanced_training.min_timestep),
+            ("max_timestep", advanced_training.max_timestep),
+            ("vae", advanced_training.vae),
+            ("weighted_captions", advanced_training.weighted_captions),
+            ("debiased_estimation_loss", advanced_training.debiased_estimation_loss),
+            (
+                "sdxl_cache_text_encoder_outputs",
+                sdxl_params.sdxl_cache_text_encoder_outputs,
+            ),
+            ("sdxl_no_half_vae", sdxl_params.sdxl_no_half_vae),
+            ("text_encoder_lr", text_encoder_lr),
+            ("t5xxl_lr", t5xxl_lr),
+            ("unet_lr", unet_lr),
+            ("network_dim", network_dim),
+            ("network_weights", network_weights),
+            ("dim_from_weights", dim_from_weights),
+            ("network_alpha", network_alpha),
+            ("LoRA_type", LoRA_type),
+            ("factor", factor),
+            ("bypass_mode", bypass_mode),
+            ("dora_wd", dora_wd),
+            ("use_cp", use_cp),
+            ("use_tucker", use_tucker),
+            ("use_scalar", use_scalar),
+            ("rank_dropout_scale", rank_dropout_scale),
+            ("constrain", constrain),
+            ("rescaled", rescaled),
+            ("train_norm", train_norm),
+            ("decompose_both", decompose_both),
+            ("train_on_input", train_on_input),
+            ("conv_dim", conv_dim),
+            ("conv_alpha", conv_alpha),
+            ("sample_every_n_steps", sample.sample_every_n_steps),
+            ("sample_every_n_epochs", sample.sample_every_n_epochs),
+            ("sample_sampler", sample.sample_sampler),
+            ("sample_prompts", sample.sample_prompts),
+            ("down_lr_weight", down_lr_weight),
+            ("mid_lr_weight", mid_lr_weight),
+            ("up_lr_weight", up_lr_weight),
+            ("block_lr_zero_threshold", block_lr_zero_threshold),
+            ("block_dims", block_dims),
+            ("block_alphas", block_alphas),
+            ("conv_block_dims", conv_block_dims),
+            ("conv_block_alphas", conv_block_alphas),
+            ("unit", unit),
+            ("scale_weight_norms", scale_weight_norms),
+            ("network_dropout", network_dropout),
+            ("rank_dropout", rank_dropout),
+            ("module_dropout", module_dropout),
+            ("LyCORIS_preset", LyCORIS_preset),
+            ("loraplus_lr_ratio", loraplus_lr_ratio),
+            ("loraplus_text_encoder_lr_ratio", loraplus_text_encoder_lr_ratio),
+            ("loraplus_unet_lr_ratio", loraplus_unet_lr_ratio),
+            ("train_lora_ggpo", train_lora_ggpo),
+            ("ggpo_sigma", ggpo_sigma),
+            ("ggpo_beta", ggpo_beta),
+            ("huggingface_repo_id", huggingface.huggingface_repo_id),
+            ("huggingface_token", huggingface.huggingface_token),
+            ("huggingface_repo_type", huggingface.huggingface_repo_type),
+            ("huggingface_repo_visibility", huggingface.huggingface_repo_visibility),
+            ("huggingface_path_in_repo", huggingface.huggingface_path_in_repo),
+            ("save_state_to_huggingface", huggingface.save_state_to_huggingface),
+            ("resume_from_huggingface", huggingface.resume_from_huggingface),
+            ("async_upload", huggingface.async_upload),
+            ("metadata_author", metadata.metadata_author),
+            ("metadata_description", metadata.metadata_description),
+            ("metadata_license", metadata.metadata_license),
+            ("metadata_tags", metadata.metadata_tags),
+            ("metadata_title", metadata.metadata_title),
+            (
+                "flux1_cache_text_encoder_outputs",
+                flux1_training.flux1_cache_text_encoder_outputs,
+            ),
+            (
+                "flux1_cache_text_encoder_outputs_to_disk",
+                flux1_training.flux1_cache_text_encoder_outputs_to_disk,
+            ),
+            ("model_type", flux1_training.model_type),
+            ("ae", flux1_training.ae),
+            ("clip_l", flux1_training.clip_l),
+            ("t5xxl", flux1_training.t5xxl),
+            ("discrete_flow_shift", flux1_training.discrete_flow_shift),
+            ("model_prediction_type", flux1_training.model_prediction_type),
+            ("timestep_sampling", flux1_training.timestep_sampling),
+            ("split_mode", flux1_training.split_mode),
+            ("train_blocks", flux1_training.train_blocks),
+            ("t5xxl_max_token_length", flux1_training.t5xxl_max_token_length),
+            ("enable_all_linear", flux1_training.enable_all_linear),
+            ("guidance_scale", flux1_training.guidance_scale),
+            ("mem_eff_save", flux1_training.mem_eff_save),
+            ("apply_t5_attn_mask", flux1_training.apply_t5_attn_mask),
+            ("split_qkv", flux1_training.split_qkv),
+            ("train_t5xxl", flux1_training.train_t5xxl),
+            ("cpu_offload_checkpointing", flux1_training.cpu_offload_checkpointing),
+            ("blocks_to_swap", advanced_training.blocks_to_swap),
+            ("single_blocks_to_swap", flux1_training.single_blocks_to_swap),
+            ("double_blocks_to_swap", flux1_training.double_blocks_to_swap),
+            ("show_timesteps", advanced_training.show_timesteps),
+            ("show_timesteps_resolution", advanced_training.show_timesteps_resolution),
+            ("img_attn_dim", flux1_training.img_attn_dim),
+            ("img_mlp_dim", flux1_training.img_mlp_dim),
+            ("img_mod_dim", flux1_training.img_mod_dim),
+            ("single_dim", flux1_training.single_dim),
+            ("txt_attn_dim", flux1_training.txt_attn_dim),
+            ("txt_mlp_dim", flux1_training.txt_mlp_dim),
+            ("txt_mod_dim", flux1_training.txt_mod_dim),
+            ("single_mod_dim", flux1_training.single_mod_dim),
+            ("in_dims", flux1_training.in_dims),
+            ("train_double_block_indices", flux1_training.train_double_block_indices),
+            ("train_single_block_indices", flux1_training.train_single_block_indices),
+            (
+                "sd3_cache_text_encoder_outputs",
+                sd3_training.sd3_cache_text_encoder_outputs,
+            ),
+            (
+                "sd3_cache_text_encoder_outputs_to_disk",
+                sd3_training.sd3_cache_text_encoder_outputs_to_disk,
+            ),
+            ("sd3_fused_backward_pass", sd3_training.sd3_fused_backward_pass),
+            ("clip_g", sd3_training.clip_g),
+            ("clip_g_dropout_rate", sd3_training.clip_g_dropout_rate),
+            ("sd3_clip_l", sd3_training.clip_l),
+            ("sd3_clip_l_dropout_rate", sd3_training.clip_l_dropout_rate),
+            (
+                "sd3_disable_mmap_load_safetensors",
+                sd3_training.disable_mmap_load_safetensors,
+            ),
+            ("sd3_enable_scaled_pos_embed", sd3_training.enable_scaled_pos_embed),
+            ("logit_mean", sd3_training.logit_mean),
+            ("logit_std", sd3_training.logit_std),
+            ("mode_scale", sd3_training.mode_scale),
+            ("pos_emb_random_crop_rate", sd3_training.pos_emb_random_crop_rate),
+            ("save_clip", sd3_training.save_clip),
+            ("save_t5xxl", sd3_training.save_t5xxl),
+            ("sd3_t5_dropout_rate", sd3_training.t5_dropout_rate),
+            ("sd3_t5xxl", sd3_training.t5xxl),
+            ("t5xxl_device", sd3_training.t5xxl_device),
+            ("t5xxl_dtype", sd3_training.t5xxl_dtype),
+            ("sd3_text_encoder_batch_size", sd3_training.sd3_text_encoder_batch_size),
+            ("weighting_scheme", sd3_training.weighting_scheme),
+            ("sd3_checkbox", source_model.sd3_checkbox),
+            (
+                "hunyuan_image_cache_text_encoder_outputs",
+                hunyuan_image_training.cache_text_encoder_outputs,
+            ),
+            (
+                "hunyuan_image_cache_text_encoder_outputs_to_disk",
+                hunyuan_image_training.cache_text_encoder_outputs_to_disk,
+            ),
+            ("hunyuan_text_encoder", hunyuan_image_training.text_encoder),
+            ("hunyuan_byt5", hunyuan_image_training.byt5),
+            ("hunyuan_vae", hunyuan_image_training.vae),
+            ("hunyuan_discrete_flow_shift", hunyuan_image_training.discrete_flow_shift),
+            (
+                "hunyuan_model_prediction_type",
+                hunyuan_image_training.model_prediction_type,
+            ),
+            ("hunyuan_timestep_sampling", hunyuan_image_training.timestep_sampling),
+            ("hunyuan_sigmoid_scale", hunyuan_image_training.sigmoid_scale),
+            ("hunyuan_attn_mode", hunyuan_image_training.attn_mode),
+            ("hunyuan_split_attn", hunyuan_image_training.split_attn),
+            ("hunyuan_fp8_scaled", hunyuan_image_training.fp8_scaled),
+            ("hunyuan_fp8_vl", hunyuan_image_training.fp8_vl),
+            ("hunyuan_text_encoder_cpu", hunyuan_image_training.text_encoder_cpu),
+            ("hunyuan_vae_chunk_size", hunyuan_image_training.vae_chunk_size),
+            ("hunyuan_image_checkbox", source_model.hunyuan_image_checkbox),
+            (
+                "anima_cache_text_encoder_outputs",
+                anima_training.cache_text_encoder_outputs,
+            ),
+            (
+                "anima_cache_text_encoder_outputs_to_disk",
+                anima_training.cache_text_encoder_outputs_to_disk,
+            ),
+            ("anima_qwen3", anima_training.qwen3),
+            ("anima_vae", anima_training.vae),
+            ("anima_llm_adapter_path", anima_training.llm_adapter_path),
+            ("anima_t5_tokenizer_path", anima_training.t5_tokenizer_path),
+            ("anima_discrete_flow_shift", anima_training.discrete_flow_shift),
+            ("anima_timestep_sampling", anima_training.timestep_sampling),
+            ("anima_sigmoid_scale", anima_training.sigmoid_scale),
+            ("anima_qwen3_max_token_length", anima_training.qwen3_max_token_length),
+            ("anima_t5_max_token_length", anima_training.t5_max_token_length),
+            ("anima_attn_mode", anima_training.attn_mode),
+            ("anima_split_attn", anima_training.split_attn),
+            ("anima_vae_chunk_size", anima_training.vae_chunk_size),
+            ("anima_vae_disable_cache", anima_training.vae_disable_cache),
+            (
+                "anima_unsloth_offload_checkpointing",
+                anima_training.unsloth_offload_checkpointing,
+            ),
+            ("anima_qwen_image_vae_2d", anima_training.qwen_image_vae_2d),
+            ("anima_compile", anima_training.compile),
+            ("anima_torch_compile", anima_training.torch_compile),
+            ("anima_compile_backend", anima_training.compile_backend),
+            ("anima_compile_mode", anima_training.compile_mode),
+            ("anima_compile_dynamic", anima_training.compile_dynamic),
+            ("anima_compile_fullgraph", anima_training.compile_fullgraph),
+            ("anima_compile_cache_size_limit", anima_training.compile_cache_size_limit),
+            ("anima_checkbox", source_model.anima_checkbox),
+            (
+                "lumina_cache_text_encoder_outputs",
+                lumina_training.cache_text_encoder_outputs,
+            ),
+            (
+                "lumina_cache_text_encoder_outputs_to_disk",
+                lumina_training.cache_text_encoder_outputs_to_disk,
+            ),
+            ("lumina_gemma2", lumina_training.gemma2),
+            ("lumina_ae", lumina_training.ae),
+            ("lumina_discrete_flow_shift", lumina_training.discrete_flow_shift),
+            (
+                "lumina_model_prediction_type",
+                lumina_training.model_prediction_type,
+            ),
+            ("lumina_timestep_sampling", lumina_training.timestep_sampling),
+            ("lumina_sigmoid_scale", lumina_training.sigmoid_scale),
+            (
+                "lumina_gemma2_max_token_length",
+                lumina_training.gemma2_max_token_length,
+            ),
+            ("lumina_system_prompt", lumina_training.system_prompt),
+            ("lumina_use_flash_attn", lumina_training.use_flash_attn),
+            ("lumina_use_sage_attn", lumina_training.use_sage_attn),
+            ("lumina_checkbox", source_model.lumina_checkbox),
         ]
+        settings_list = [comp for _, comp in FIELD_REGISTRY]
+
+        global last_built_field_registry
+        last_built_field_registry = FIELD_REGISTRY
+
+        # GH #3543 M2: adapters at the Gradio boundary look up each argument by
+        # component identity (via FIELD_REGISTRY) rather than by position, so a
+        # field added out of order can no longer silently shift every
+        # subsequent value into the wrong parameter. train_model's/
+        # save_configuration's/open_configuration's own signatures and bodies
+        # are untouched; only the .click()/.input() wiring below changes.
+        def _kwargs_from_registry(data: dict) -> dict:
+            return {name: data[comp] for name, comp in FIELD_REGISTRY}
+
+        def _make_open_configuration_entry(
+            ask_for_file_comp, apply_preset_comp, output_file_path_comp
+        ):
+            def _entry(data: dict):
+                output_components = (
+                    [output_file_path_comp]
+                    + settings_list
+                    + [training_preset, convolution_row]
+                )
+                result = open_configuration(
+                    ask_for_file=data[ask_for_file_comp],
+                    apply_preset=data[apply_preset_comp],
+                    file_path=data[configuration.config_file_name],
+                    training_preset=data[training_preset],
+                    **_kwargs_from_registry(data),
+                )
+                # Missing config file returns None — emit no-op updates so every
+                # wired output is accounted for (partial {} is not guaranteed).
+                if result is None:
+                    return {comp: gr.update() for comp in output_components}
+                if len(result) != len(output_components):
+                    raise ValueError(
+                        f"open_configuration returned {len(result)} values, "
+                        f"expected {len(output_components)} "
+                        f"(FIELD_REGISTRY/signature drift?)"
+                    )
+                return dict(zip(output_components, result))
+
+            return _entry
+
+        def _save_configuration_entry(data: dict):
+            return save_configuration(
+                save_as_bool=data[dummy_db_false],
+                file_path=data[configuration.config_file_name],
+                **_kwargs_from_registry(data),
+            )
+
+        def _make_train_model_entry(print_only_comp):
+            def _entry(data: dict):
+                return train_model(
+                    headless=data[dummy_headless],
+                    print_only=data[print_only_comp],
+                    **_kwargs_from_registry(data),
+                )
+
+            return _entry
+
+        # Discarded on preset selection: the visible config_file_name field
+        # must not be overwritten just because a preset was applied.
+        preset_discard_output = gr.Textbox(visible=False)
+
+        open_config_entry = _make_open_configuration_entry(
+            dummy_db_true, dummy_db_false, configuration.config_file_name
+        )
+        load_config_entry = _make_open_configuration_entry(
+            dummy_db_false, dummy_db_false, configuration.config_file_name
+        )
+        preset_entry = _make_open_configuration_entry(
+            dummy_db_false, dummy_db_true, preset_discard_output
+        )
+        train_model_entry = _make_train_model_entry(dummy_db_false)
+        print_command_entry = _make_train_model_entry(dummy_db_true)
+
+        global last_built_gui_entries
+        last_built_gui_entries = {
+            "open_configuration": open_config_entry,
+            "load_configuration": load_config_entry,
+            "apply_preset": preset_entry,
+            "save_configuration": _save_configuration_entry,
+            "train_model": train_model_entry,
+            "print_command": print_command_entry,
+            "components": {
+                "dummy_headless": dummy_headless,
+                "dummy_db_true": dummy_db_true,
+                "dummy_db_false": dummy_db_false,
+                "config_file_name": configuration.config_file_name,
+                "training_preset": training_preset,
+                "convolution_row": convolution_row,
+            },
+        }
 
         configuration.button_open_config.click(
-            open_configuration,
-            inputs=[dummy_db_true, dummy_db_false, configuration.config_file_name]
-            + settings_list
-            + [training_preset],
-            outputs=[configuration.config_file_name]
-            + settings_list
-            + [training_preset, convolution_row],
+            open_config_entry,
+            inputs={
+                dummy_db_true,
+                dummy_db_false,
+                configuration.config_file_name,
+                *settings_list,
+                training_preset,
+            },
+            outputs={
+                configuration.config_file_name,
+                *settings_list,
+                training_preset,
+                convolution_row,
+            },
             show_progress=False,
         )
 
         configuration.button_load_config.click(
-            open_configuration,
-            inputs=[dummy_db_false, dummy_db_false, configuration.config_file_name]
-            + settings_list
-            + [training_preset],
-            outputs=[configuration.config_file_name]
-            + settings_list
-            + [training_preset, convolution_row],
+            load_config_entry,
+            inputs={
+                dummy_db_false,
+                configuration.config_file_name,
+                *settings_list,
+                training_preset,
+            },
+            outputs={
+                configuration.config_file_name,
+                *settings_list,
+                training_preset,
+                convolution_row,
+            },
             show_progress=False,
         )
 
         training_preset.input(
-            open_configuration,
-            inputs=[dummy_db_false, dummy_db_true, configuration.config_file_name]
-            + settings_list
-            + [training_preset],
-            outputs=[gr.Textbox(visible=False)]
-            + settings_list
-            + [training_preset, convolution_row],
+            preset_entry,
+            inputs={
+                dummy_db_false,
+                dummy_db_true,
+                configuration.config_file_name,
+                *settings_list,
+                training_preset,
+            },
+            outputs={
+                preset_discard_output,
+                *settings_list,
+                training_preset,
+                convolution_row,
+            },
             show_progress=False,
         )
 
         configuration.button_save_config.click(
-            save_configuration,
-            inputs=[dummy_db_false, configuration.config_file_name] + settings_list,
+            _save_configuration_entry,
+            inputs={dummy_db_false, configuration.config_file_name, *settings_list},
             outputs=[configuration.config_file_name],
             show_progress=False,
         )
@@ -3075,8 +4061,8 @@ def lora_tab(
         )
 
         executor.button_run.click(
-            train_model,
-            inputs=[dummy_headless] + [dummy_db_false] + settings_list,
+            train_model_entry,
+            inputs={dummy_headless, dummy_db_false, *settings_list},
             outputs=[executor.button_run, executor.button_stop_training, run_state],
             show_progress=False,
         )
@@ -3087,24 +4073,16 @@ def lora_tab(
         )
 
         button_print.click(
-            train_model,
-            inputs=[dummy_headless] + [dummy_db_true] + settings_list,
+            print_command_entry,
+            inputs={dummy_headless, dummy_db_true, *settings_list},
             show_progress=False,
         )
 
     with gr.Tab("Tools"):
-        lora_tools = LoRATools(headless=headless)
+        LoRATools(headless=headless)
 
     with gr.Tab("Guides"):
-        gr.Markdown("This section provide Various LoRA guides and information...")
-        if os.path.exists(rf"{scriptdir}/docs/LoRA/top_level.md"):
-            with open(
-                os.path.join(rf"{scriptdir}/docs/LoRA/top_level.md"),
-                "r",
-                encoding="utf-8",
-            ) as file:
-                guides_top_level = file.read() + "\n"
-            gr.Markdown(guides_top_level)
+        gradio_guides("LoRA", "LoRA")
 
     return (
         source_model.train_data_dir,

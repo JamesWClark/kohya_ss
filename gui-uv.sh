@@ -19,21 +19,34 @@ fi
 
 if [ -n "$SUDO_USER" ] || [ -n "$SUDO_COMMAND" ]; then
     echo "The sudo command resets the non-essential environment variables, we keep the LD_LIBRARY_PATH variable."
-    export LD_LIBRARY_PATH=$(sudo -i printenv LD_LIBRARY_PATH)
+    LD_LIBRARY_PATH=$(sudo -i printenv LD_LIBRARY_PATH)
+    export LD_LIBRARY_PATH
 fi
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 cd "$SCRIPT_DIR" || exit 1
 
-# Check if --quiet is in the arguments
+# Script-only flags (not passed to kohya_gui.py):
+#   --quiet      run uv quietly
+#   --use-rocm   AMD ROCm 7.2 build of PyTorch (Linux x86_64), instead of CUDA
+#   --use-ipex   Intel Arc (native PyTorch XPU) build of PyTorch (Linux x86_64)
+# ROCm and XPU are separate uv dependency groups; see docs/Installation/uv_linux.md.
 uv_quiet=""
+uv_group_args=()
 args=()
 for arg in "$@"; do
-  if [[ "$arg" == "--quiet" ]]; then
-    uv_quiet="--quiet"
-  else
-    args+=("$arg")
-  fi
+  case "$arg" in
+    --quiet) uv_quiet="--quiet" ;;
+    --use-rocm) uv_group_args=(--no-default-groups --group rocm) ;;
+    --use-ipex)
+      uv_group_args=(--no-default-groups --group xpu)
+      export NEOReadDebugKeys="${NEOReadDebugKeys:-1}"
+      export ClDeviceGlobalMemSizeAvailablePercent="${ClDeviceGlobalMemSizeAvailablePercent:-100}"
+      export SYCL_CACHE_PERSISTENT="${SYCL_CACHE_PERSISTENT:-1}"
+      export PYTORCH_ENABLE_XPU_FALLBACK="${PYTORCH_ENABLE_XPU_FALLBACK:-1}"
+      ;;
+    *) args+=("$arg") ;;
+  esac
 done
 
 if ! command -v uv &> /dev/null; then
@@ -52,4 +65,13 @@ if [[ "$uv_quiet" == "--quiet" ]]; then
 fi
 
 git submodule update --init --recursive
-uv run $uv_quiet kohya_gui.py --noverify "${args[@]}"
+
+# Sync once with the groups this launch needs (cuda by default, rocm or xpu when asked).
+# Then every `uv run` below the GUI, including the training launch
+# (`uv run accelerate launch`), must not sync again: a bare `uv run` syncs the default
+# groups (cuda) and would swap the ROCm or XPU torch back to CUDA.
+uv sync $uv_quiet "${uv_group_args[@]}" || exit $?
+export UV_NO_SYNC=1
+
+echo "Launching Kohya GUI via uv..."
+uv run $uv_quiet kohya_gui.py "${args[@]}"

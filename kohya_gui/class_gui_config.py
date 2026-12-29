@@ -1,6 +1,7 @@
 import toml
-from .common_gui import scriptdir
 from .custom_logging import setup_logging
+from .redaction import redact_value
+from .toml_dump import dump_toml
 
 # Set up logging
 log = setup_logging()
@@ -16,6 +17,7 @@ class KohyaSSGUIConfig:
         Initialize the KohyaSSGUIConfig class.
         """
         self.config = self.load_config(config_file_path=config_file_path)
+        self.allowed_paths = self.get_allowed_paths()
 
     def load_config(self, config_file_path: str = "./config.toml") -> dict:
         """
@@ -46,7 +48,7 @@ class KohyaSSGUIConfig:
         """
         # Write the configuration data to the TOML file
         with open(f"{config_file_path}", "w", encoding="utf-8") as f:
-            toml.dump(config, f)
+            dump_toml(config, f)
 
     def get(self, key: str, default=None):
         """
@@ -77,9 +79,15 @@ class KohyaSSGUIConfig:
             # Update `data` to the value associated with the current key
             data = data.get(k)
 
-        # Return the final value
-        log.debug(f"Returned {data}")
+        # Return the final value (secrets are never written to the log)
+        log.debug(f"Returned {redact_value(keys[-1], data)}")
         return data
+
+    def get_allowed_paths(self) -> list:
+        """
+        Retrieves the list of allowed paths from the [server] section of the config file.
+        """
+        return self.get("server.allowed_paths", [])
 
     def is_config_loaded(self) -> bool:
         """

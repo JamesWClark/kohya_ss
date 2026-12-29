@@ -1,5 +1,4 @@
 import gradio as gr
-import subprocess
 import os
 import sys
 from .common_gui import (
@@ -7,9 +6,11 @@ from .common_gui import (
     get_file_path,
     scriptdir,
     list_files,
-    create_refresh_button, setup_environment
+    create_refresh_button,
+    setup_environment,
 )
 
+from .class_tool_runner import ToolRunner
 from .custom_logging import setup_logging
 
 # Set up logging
@@ -18,9 +19,11 @@ log = setup_logging()
 folder_symbol = "\U0001f4c2"  # 📂
 refresh_symbol = "\U0001f504"  # 🔄
 save_style_symbol = "\U0001f4be"  # 💾
-document_symbol = "\U0001F4C4"  # 📄
+document_symbol = "\U0001f4c4"  # 📄
 
 PYTHON = sys.executable
+
+runner = ToolRunner()
 
 
 def resize_lora(
@@ -32,6 +35,8 @@ def resize_lora(
     dynamic_method,
     dynamic_param,
     verbose,
+    svd_lowrank_niter,
+    svd_method="merged",
 ):
     # Check for caption_text_input
     if model == "":
@@ -56,6 +61,11 @@ def resize_lora(
                 f"Dynamic parameter for {dynamic_method} need to be between 0 and 1..."
             )
             return
+
+    save_to = (save_to or "").strip()
+    if not save_to:
+        log.info("Please provide a save-to path")
+        return
 
     # Check if save_to end with one of the defines extension. If not add .safetensors.
     if not save_to.endswith((".pt", ".safetensors")):
@@ -86,6 +96,13 @@ def resize_lora(
         run_cmd.append("--dynamic_param")
         run_cmd.append(str(dynamic_param))
 
+    # 'qr' ignores the lowrank iterations (the script warns when it gets them)
+    if svd_method == "qr":
+        run_cmd.extend(["--svd_method", svd_method])
+    elif svd_lowrank_niter is not None:
+        run_cmd.append("--svd_lowrank_niter")
+        run_cmd.append(str(int(svd_lowrank_niter)))
+
     # Check for verbosity
     if verbose:
         run_cmd.append("--verbose")
@@ -97,9 +114,8 @@ def resize_lora(
     log.info(f"Executing command: {command_to_run}")
 
     # Run the command in the sd-scripts folder context
-    subprocess.run(run_cmd, env=env)
-
-    log.info("Done resizing...")
+    returncode = runner.run(run_cmd, env=env)
+    runner.report(log, returncode, "resizing")
 
 
 ###
@@ -231,8 +247,27 @@ def gradio_resize_lora_tab(
                 value="cuda",
                 interactive=True,
             )
+        with gr.Row():
+            svd_method = gr.Radio(
+                label="SVD method",
+                info="merged: SVD of the merged weight. qr: exact SVD without merging, much faster on large LoRAs",
+                choices=["merged", "qr"],
+                value="merged",
+                interactive=True,
+            )
+            svd_lowrank_niter = gr.Number(
+                label="SVD lowrank iterations",
+                info="Number of iterations for svd_lowrank on large matrices (>2048 dims). 0 to disable and use full SVD. Ignored with the qr method",
+                value=2,
+                minimum=0,
+                step=1,
+                precision=0,
+                interactive=True,
+            )
 
-        convert_button = gr.Button("Resize model")
+        with gr.Row():
+            convert_button = gr.Button("Resize model")
+            runner.stop_button()
 
         convert_button.click(
             resize_lora,
@@ -245,6 +280,8 @@ def gradio_resize_lora_tab(
                 dynamic_method,
                 dynamic_param,
                 verbose,
+                svd_lowrank_niter,
+                svd_method,
             ],
             show_progress=False,
         )

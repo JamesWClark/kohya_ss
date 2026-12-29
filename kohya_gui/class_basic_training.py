@@ -5,6 +5,7 @@ from .custom_logging import setup_logging
 # Set up logging
 log = setup_logging()
 
+
 class BasicTraining:
     """
     This class configures and initializes the basic training settings for a machine learning model,
@@ -14,7 +15,7 @@ class BasicTraining:
         sdxl_checkbox (gr.Checkbox): Checkbox to enable SDXL training.
         learning_rate_value (str): Initial learning rate value.
         lr_scheduler_value (str): Initial learning rate scheduler value.
-        lr_warmup_value (str): Initial learning rate warmup value.
+        lr_warmup_value (float): Initial learning rate warmup percent value.
         finetuning (bool): If True, enables fine-tuning of the model.
         dreambooth (bool): If True, enables Dreambooth training.
     """
@@ -24,7 +25,7 @@ class BasicTraining:
         sdxl_checkbox: gr.Checkbox,
         learning_rate_value: float = "1e-6",
         lr_scheduler_value: str = "constant",
-        lr_warmup_value: float = "0",
+        lr_warmup_value: float = 0,
         lr_warmup_steps_value: int = 0,
         finetuning: bool = False,
         dreambooth: bool = False,
@@ -37,7 +38,7 @@ class BasicTraining:
             sdxl_checkbox (gr.Checkbox): Checkbox to enable SDXL training.
             learning_rate_value (str): Initial learning rate value.
             lr_scheduler_value (str): Initial learning rate scheduler value.
-            lr_warmup_value (str): Initial learning rate warmup value.
+            lr_warmup_value (float): Initial learning rate warmup percent value.
             finetuning (bool): If True, enables fine-tuning of the model.
             dreambooth (bool): If True, enables Dreambooth training.
         """
@@ -45,11 +46,11 @@ class BasicTraining:
         self.learning_rate_value = learning_rate_value
         self.lr_scheduler_value = lr_scheduler_value
         self.lr_warmup_value = lr_warmup_value
-        self.lr_warmup_steps_value= lr_warmup_steps_value
+        self.lr_warmup_steps_value = lr_warmup_steps_value
         self.finetuning = finetuning
         self.dreambooth = dreambooth
         self.config = config
-        
+
         # Initialize old_lr_warmup and old_lr_warmup_steps with default values
         self.old_lr_warmup = 0
         self.old_lr_warmup_steps = 0
@@ -99,7 +100,7 @@ class BasicTraining:
             # Initialize the maximum train epochs input
             self.max_train_epochs = gr.Number(
                 label="Max train epoch",
-                info="training epochs (overrides max_train_steps). 0 = no override",
+                info="training epochs (overrides max_train_steps). 0 = no override; with steps also 0, Epoch is used",
                 step=1,
                 # precision=0,
                 minimum=0,
@@ -108,7 +109,7 @@ class BasicTraining:
             # Initialize the maximum train steps input
             self.max_train_steps = gr.Number(
                 label="Max train steps",
-                info="Overrides # training steps. 0 = no override",
+                info="Overrides # training steps. 0 = no override; with epochs also 0, Epoch is used",
                 step=1,
                 # precision=0,
                 value=self.config.get("basic.max_train_steps", 1600),
@@ -125,6 +126,7 @@ class BasicTraining:
                 choices=["", ".cap", ".caption", ".txt"],
                 value=".txt",
                 interactive=True,
+                allow_custom_value=True,
             )
 
     def init_precision_and_resources_controls(self) -> None:
@@ -175,7 +177,7 @@ class BasicTraining:
                 ],
                 value=self.config.get("basic.lr_scheduler", self.lr_scheduler_value),
             )
-            
+
             # Initialize the learning rate scheduler type dropdown
             self.lr_scheduler_type = gr.Dropdown(
                 label="LR Scheduler type",
@@ -187,7 +189,7 @@ class BasicTraining:
                 value=self.config.get("basic.lr_scheduler_type", ""),
                 allow_custom_value=True,
             )
-            
+
             # Initialize the optimizer dropdown
             self.optimizer = gr.Dropdown(
                 label="Optimizer",
@@ -230,7 +232,9 @@ class BasicTraining:
         """
         with gr.Row():
             # Initialize the maximum gradient norm slider
-            self.max_grad_norm = gr.Number(label='Max grad norm', value=1.0, interactive=True)
+            self.max_grad_norm = gr.Number(
+                label="Max grad norm", value=1.0, interactive=True
+            )
             # Initialize the learning rate scheduler extra arguments textbox
             self.lr_scheduler_args = gr.Textbox(
                 label="LR scheduler extra arguments",
@@ -258,12 +262,21 @@ class BasicTraining:
                 else "Learning rate"
             )
             # Initialize the learning rate number input
+            # sd-scripts: `learning_rate` is the base rate; the U-Net and the
+            # text encoder use it unless they have their own (unet_lr,
+            # text_encoder_lr). Fine-tuning and DreamBooth have a rate per part.
+            lr_info = (
+                "Learning rate of the U-Net (the text encoders have their own below)"
+                if self.finetuning or self.dreambooth
+                else "Base learning rate. The U-Net and the text encoder use it "
+                "unless they have their own rate"
+            )
             self.learning_rate = gr.Number(
                 label=lr_label,
                 value=self.config.get("basic.learning_rate", self.learning_rate_value),
                 minimum=-1,
                 maximum=1,
-                info="Set to 0 to not train the Unet",
+                info=lr_info,
             )
             # Initialize the learning rate TE number input
             self.learning_rate_te = gr.Number(
@@ -309,19 +322,21 @@ class BasicTraining:
             # Initialize the learning rate warmup steps override
             self.lr_warmup_steps = gr.Number(
                 label="LR warmup steps (override)",
-                value=self.config.get("basic.lr_warmup_steps", self.lr_warmup_steps_value),
+                value=self.config.get(
+                    "basic.lr_warmup_steps", self.lr_warmup_steps_value
+                ),
                 minimum=0,
                 step=1,
             )
-            
+
             def lr_scheduler_changed(scheduler, value, value_lr_warmup_steps):
                 if scheduler == "constant":
                     self.old_lr_warmup = value
                     self.old_lr_warmup_steps = value_lr_warmup_steps
                     value = 0
                     value_lr_warmup_steps = 0
-                    interactive=False
-                    info="Can't use LR warmup with LR Scheduler constant... setting to 0 and disabling field..."
+                    interactive = False
+                    info = "Can't use LR warmup with LR Scheduler constant... setting to 0 and disabling field..."
                 else:
                     if self.old_lr_warmup != 0:
                         value = self.old_lr_warmup
@@ -329,10 +344,14 @@ class BasicTraining:
                     if self.old_lr_warmup_steps != 0:
                         value_lr_warmup_steps = self.old_lr_warmup_steps
                         self.old_lr_warmup_steps = 0
-                    interactive=True
-                    info=""
-                return gr.Slider(value=value, interactive=interactive, info=info), gr.Number(value=value_lr_warmup_steps, interactive=interactive, info=info)
-            
+                    interactive = True
+                    info = ""
+                return gr.Slider(
+                    value=value, interactive=interactive, info=info
+                ), gr.Number(
+                    value=value_lr_warmup_steps, interactive=interactive, info=info
+                )
+
             self.lr_scheduler.change(
                 lr_scheduler_changed,
                 inputs=[self.lr_scheduler, self.lr_warmup, self.lr_warmup_steps],
@@ -349,7 +368,7 @@ class BasicTraining:
                 label="LR # cycles",
                 minimum=1,
                 # precision=0, # round to nearest integer
-                step=1, # Increment value by 1
+                step=1,  # Increment value by 1
                 info="Number of restarts for cosine scheduler with restarts",
                 value=self.config.get("basic.lr_scheduler_num_cycles", 1),
             )
